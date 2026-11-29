@@ -5,10 +5,10 @@ import java.util.*;
 import tools.jackson.databind.JsonNode;
 
 /** Only server-rendered source facts can be returned, even if the model emits malicious text. */
-final class NoticeSummaryFacts {
+public final class NoticeSummaryFacts {
     private NoticeSummaryFacts(){}
 
-    static List<String> from(String source,JsonNode payload,JsonNode bulletin,JsonNode codes){
+    public static List<String> from(String source,JsonNode payload,JsonNode bulletin,JsonNode codes){
         var facts=new LinkedHashSet<String>();
         add(facts,"발표시각(KST)",payload,"tmFc");
         if("KMA_EARTHQUAKE".equals(source)){

@@ -158,7 +158,7 @@ class KmaNoticeCollectionPostgresTest {
         var ollama=mock(OllamaChatClient.class);
         when(ollama.isConfigured()).thenReturn(true);
         when(ollama.modelName()).thenReturn("qwen3-vl:4b-instruct");
-        when(ollama.chat(anyString(),anyString(),anyMap(),any())).thenAnswer(call->{
+        when(ollama.chatInBackground(anyString(),anyString(),anyMap(),any())).thenAnswer(call->{
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
             var input=json.readTree(call.getArgument(1,String.class));
             var order=java.util.stream.IntStream.range(0,input.size()).boxed().toList();
@@ -167,7 +167,7 @@ class KmaNoticeCollectionPostgresTest {
         var worker=worker(clock,Optional.of(ollama));
         worker.poll();
         worker.poll();
-        verify(ollama,times(1)).chat(anyString(),anyString(),anyMap(),any());
+        verify(ollama,times(1)).chatInBackground(anyString(),anyString(),anyMap(),any());
         assertEquals("AI",controller.summary(notice).get("answerType"));
 
         var collector=new WarningDetailCollector(db,provider,json);
@@ -208,7 +208,7 @@ class KmaNoticeCollectionPostgresTest {
         change.put("title","합성 최종 발표");
         writer.save(source,WARNING,List.of(new CollectedRecord(base.key(),change)),clock.instant());
         doReturn(new OllamaChatClient.Response("{\"order\":[0,0]}","qwen3-vl:4b-instruct",Duration.ZERO))
-                .when(ollama).chat(anyString(),anyString(),anyMap(),any());
+                .when(ollama).chatInBackground(anyString(),anyString(),anyMap(),any());
         new NoticeSummaryWorker(db,manager,json,clock,Optional.of(ollama),60000,1000,1).poll();
         assertEquals("FAILED",controller.summary(notice).get("status"));
         assertEquals("FALLBACK",controller.summary(notice).get("answerType"));

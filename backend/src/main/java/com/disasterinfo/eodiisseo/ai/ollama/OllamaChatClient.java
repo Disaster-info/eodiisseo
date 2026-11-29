@@ -37,11 +37,13 @@ public class OllamaChatClient implements AutoCloseable {
     private final OllamaSettings settings;
     private final HttpClient http;
     private final Semaphore generationSlots;
+    private final Semaphore backgroundSlots;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public OllamaChatClient(OllamaSettings settings) {
         this.settings = java.util.Objects.requireNonNull(settings);
         generationSlots = new Semaphore(settings.maxConcurrentGenerations());
+        backgroundSlots = new Semaphore(Math.max(1, settings.maxConcurrentGenerations() - 1));
         http = HttpClient.newBuilder().connectTimeout(settings.connectTimeout())
                 .followRedirects(HttpClient.Redirect.NEVER).version(HttpClient.Version.HTTP_1_1)
                 .proxy(new ProxySelector() {
@@ -87,6 +89,16 @@ public class OllamaChatClient implements AutoCloseable {
             return exchangeChat(systemPrompt, userPrompt, jsonSchema, deadline);
         } finally {
             generationSlots.release();
+        }
+    }
+
+    /** Leave a slot available to foreground requests when configured with two or more slots. */
+    public Response chatInBackground(String systemPrompt, String userPrompt, Map<String, Object> schema, Instant deadline) {
+        if (!backgroundSlots.tryAcquire()) throw new OllamaException(CAPACITY_EXCEEDED);
+        try {
+            return chat(systemPrompt, userPrompt, schema, deadline);
+        } finally {
+            backgroundSlots.release();
         }
     }
 

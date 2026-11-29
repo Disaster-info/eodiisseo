@@ -56,6 +56,8 @@ public class ChatService {
     private final Clock clock;
     private final Duration responseLimit;
     private final Set<UUID> generatingMembers = ConcurrentHashMap.newKeySet();
+    @Autowired(required = false)
+    private SituationalGuidance situational;
 
     public ChatService(Optional<ChatAuthenticationPort> authentication,Optional<ChatOfficialResourceSearchPort> officialSearch,
             Optional<ChatAnswerGenerationPort> generation,Optional<ChatAnswerStore> persistence,Optional<ChatRetentionPolicy> retention,
@@ -115,6 +117,13 @@ public class ChatService {
         }
         Outcome outcome;
         try {
+            if (situational != null) {
+                var turn = situational.prepare(authenticatedMemberId, request);
+                if (turn != null) {
+                    return requestSituational(authenticatedMemberId, verifiedServiceSessionId, request, question,
+                            requestedAt, auth, store, retentionPolicy, turn);
+                }
+            }
             outcome = generate(authenticatedMemberId, question, requestedAt.plus(responseLimit));
         } finally {
             generatingMembers.remove(authenticatedMemberId);
@@ -146,6 +155,83 @@ public class ChatService {
                 finished[0].status(),Duration.between(requestedAt,clock.instant()).toMillis());
         return new ChatResponse(finished[0].status()==Status.COMPLETED?AnswerType.AI:AnswerType.FALLBACK,
             finished[0].text(),finished[0].usedResources().stream().map(r->new Source(r.organization(),r.title())).toList(),saved[0].getCompletedAt());
+    }
+
+    private ChatResponse requestSituational(UUID member, UUID session, ChatRequest request, String question,
+            Instant requestedAt, ChatAuthenticationPort auth, ChatAnswerStore store, ChatRetentionPolicy policy,
+            SituationalGuidance.Turn turn) {
+        var basic = SituationalGuidance.basic(turn.situation());
+        var privacyOutcome = fallback(Status.FALLBACK);
+        recheckPrivacy(member, question, privacyOutcome);
+        Instant deadline = requestedAt.plus(responseLimit);
+        var situation = turn.situation();
+        Outcome supporting = null;
+        String searchQuestion = question;
+        if (!situation.urgent() && !situation.prohibitedPrompt()
+                && !situation.shelter() && !situation.official() && !situation.route()
+                && situation.hazards().size() == 1
+                && (request.conversationId() == null && situation.places().isEmpty()
+                    || request.conversationId() != null && question.matches("(?s).*(?:요령|방법|행동|어떻게|피해야).*"))) {
+            // Existing consent, minimization, document validation and quote validation still apply.
+            Instant ragDeadline = clock.instant().plusMillis(2500);
+            if (request.conversationId() != null) searchQuestion = situationalSearchQuestion(situation);
+            var candidate = generate(member, searchQuestion, deadline.isBefore(ragDeadline) ? deadline : ragDeadline);
+            if (!candidate.usedResources().isEmpty() && completion.isPresent()) supporting = candidate;
+        }
+        final String approvedSearchQuestion = searchQuestion;
+        final Outcome evidence = supporting;
+        var evidenceContext = evidence == null ? List.<SituationalGuidance.ChatEvidence>of()
+                : evidence.usedResources().stream().limit(3).map(resource -> {
+                    String excerpt = resource.content();
+                    return new SituationalGuidance.ChatEvidence(resource.title(),
+                            excerpt.length() <= 400 ? excerpt : "승인 자료. 필수 문맥은 서버에서 원문 그대로 표시.");
+                }).toList();
+        var reply = situational.respond(member, request, turn, deadline, evidenceContext);
+        var result = new ChatResponse[1];
+        try {
+            auth.runWithActiveSession(member, session, () -> {
+                recheckPrivacy(member, question, privacyOutcome);
+                java.util.function.Consumer<Boolean> persist = current -> {
+                    var selected = (evidence == null || current) && situational.stillPermitted(member, reply) ? reply : basic;
+                    var resources = List.<OfficialResource>of();
+                    if (current && evidence != null) {
+                        recheckPrivacy(member, approvedSearchQuestion, evidence);
+                        selected = new SituationalGuidance.Reply(selected.answer() + "\n\n" + evidence.text(),
+                                selected.sources(), selected.model() == null ? evidence.modelName() : selected.model(),
+                                selected.usedLocation());
+                        resources = evidence.usedResources();
+                    }
+                    var now = clock.instant();
+                    var answer = new ChatAnswer(UUID.randomUUID(), member, question, selected.answer(),
+                            selected.model() == null ? Status.FALLBACK : Status.COMPLETED, selected.model(),
+                            requestedAt, now, approvedExpiry(policy, requestedAt, now));
+                    saveSafely(store, answer, resources);
+                    situational.save(turn, answer.getAnswerId());
+                    var sources = new java.util.ArrayList<>(selected.sources());
+                    resources.stream().map(r -> new Source(r.organization(), r.title())).forEach(sources::add);
+                    result[0] = new ChatResponse(selected.model() == null ? AnswerType.FALLBACK : AnswerType.AI,
+                            selected.answer(), sources, now, turn.id());
+                };
+                if (evidence == null) persist.accept(false);
+                else completion.orElseThrow().withCurrentEvidence(evidence.usedResources(), persist);
+            });
+            return result[0];
+        } catch (ChatException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            LOG.warn("situational guidance persistence failed exceptionType={}", failure.getClass().getSimpleName());
+            throw new ChatException(ChatException.Reason.PERSISTENCE_FAILURE, "AI guidance persistence failed.");
+        }
+    }
+
+    private static String situationalSearchQuestion(ChatSituation situation) {
+        String hazard = switch (situation.hazards().iterator().next()) {
+            case EARTHQUAKE -> "지진"; case RAIN -> "호우"; case FLOOD -> "침수"; case WILDFIRE -> "산불";
+        };
+        var environments = situation.places().stream().sorted().map(place -> switch (place) {
+            case INDOORS -> "실내"; case OUTDOORS -> "실외"; case UNDERGROUND -> "지하공간"; case VEHICLE -> "차량";
+        }).toList();
+        return hazard + " " + String.join(" ", environments) + " 안전 행동요령";
     }
 
     private void recheckPrivacy(UUID member,String question,Outcome outcome){

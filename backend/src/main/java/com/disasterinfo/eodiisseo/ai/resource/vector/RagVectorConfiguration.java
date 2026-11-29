@@ -59,8 +59,9 @@ class RagVectorConfiguration {
 
     @Bean
     @Primary
-    ChatOfficialResourceSearchPort approvedVectorSearch(ApprovedRagPipeline pipeline) {
-        return pipeline.approvedVectorSearch();
+    ChatOfficialResourceSearchPort approvedVectorSearch(ApprovedRagPipeline pipeline,
+            @Value("${EODIISSEO_AI_VECTOR_HYBRID_ENABLED:false}") boolean hybrid) {
+        return hybrid?pipeline.approvedHybridSearch():pipeline.approvedVectorSearch();
     }
 
     @Bean

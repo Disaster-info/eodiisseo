@@ -141,6 +141,28 @@ class GuidanceCollectionPostgresTest {
         return new GuidanceCollectionWorker(db,store,manager,clock,5000,15000,60000,2,fetch);
     }
 
+    @Test void archiveSnapshotIsIdempotentAndQuotaSurvivesNewWorker(){
+        String source="MOIS_NATURAL_GUIDANCE_API";
+        db.update("update guidance_collection_source set enabled=(source_key=?)",source);
+        GuidanceCollectionWorker.Fetch response=(uri,t,e,m)->new OfficialHttp.HeadersReply(200,
+                "{\"header\":{\"resultCode\":\"00\"},\"pageNo\":1,\"totalCount\":1,\"body\":[{\"fixture\":true}]}"
+                        .getBytes(StandardCharsets.UTF_8),List.of());
+        for(int i=0;i<3;i++){
+            db.update("update guidance_collection_source set next_attempt_at=now() where source_key=?",source);
+            try(var worker=worker(response)){
+                org.springframework.test.util.ReflectionTestUtils.setField(worker,"environment",
+                        new org.springframework.mock.env.MockEnvironment()
+                                .withProperty("SAFETYDATA_NATURAL_GUIDANCE_KEY","test")
+                                .withProperty("EODIISSEO_GUIDANCE_MOIS_DAILY_LIMIT","2"));
+                worker.poll();
+            }
+        }
+        assertEquals(1,db.count("select count(*) from guidance_api_snapshot"));
+        assertEquals(1,db.count("select count(*) from guidance_api_snapshot_page"));
+        assertEquals(0,db.count("select count(*) from guidance_collection_revision where source_key=?",source));
+        assertEquals("MOIS_DAILY_LIMIT",db.one("select last_error from guidance_collection_source where source_key=?",source).get("last_error"));
+    }
+
     private Map<String,Object> state() {
         return db.one("select * from guidance_collection_source where source_key=?",KEY);
     }

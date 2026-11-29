@@ -83,22 +83,26 @@ public final class ApprovedRagPipeline {
     public record Bundle(ChatOfficialResourceSearchPort search,ChatAnswerGenerationPort generation) {}
     String modelKey() { return model.key(); }
     ChatOfficialResourceSearchPort approvedVectorSearch() { return select(Mode.EXACT); }
+    ChatOfficialResourceSearchPort approvedHybridSearch() { return select(Mode.EXACT,true); }
     /** Explicit paired activation prevents configuring exact retrieval without its context-generation guard. */
     public Bundle configure(Mode mode,ChatAnswerGenerationPort generation){
         Objects.requireNonNull(generation);
         return new Bundle(select(mode),mode==Mode.EXACT?new MandatoryContextGenerationGuard(generation):generation);
     }
     private ChatOfficialResourceSearchPort select(Mode mode){
+        return select(mode,false);
+    }
+    private ChatOfficialResourceSearchPort select(Mode mode,boolean hybrid){
         if(mode==null||mode==Mode.LEXICAL)return new ResourceService(resources,lexical,Optional.of(approvals),clock);
         if(!embeddings.configured()||!vectors.available())throw new IllegalStateException("SEMANTIC_MODE_UNAVAILABLE");
         return new ChatEvidenceGenerationPolicy(){
-            public SearchResult search(String question){return exact(question);}
-            public SearchResult recheck(String question, SearchResult evidence){return recheckIndexed(question,evidence);}
+            public SearchResult search(String question){return exact(question,hybrid);}
+            public SearchResult recheck(String question, SearchResult evidence){return recheckIndexed(question,evidence,hybrid);}
             public ChatAnswerGenerationPort guardGeneration(ChatAnswerGenerationPort delegate){return new MandatoryContextGenerationGuard(delegate);}
         };
     }
     private ChatOfficialResourceSearchPort.SearchResult recheckIndexed(String question,
-            ChatOfficialResourceSearchPort.SearchResult evidence) {
+            ChatOfficialResourceSearchPort.SearchResult evidence,boolean hybrid) {
         try {
             var query = semantic.prepare(question).orElseThrow();
             var eligible = vectors.eligible(query.topic(), model, clock.instant());
@@ -107,7 +111,7 @@ public final class ApprovedRagPipeline {
             for (var resource : evidence.resources()) {
                 var matches = eligible.stream().filter(group -> group.resourceId().equals(resource.resourceId())
                         && group.texts().equals(Arrays.asList(RagChunkGroup.BOUNDARY.split(resource.content())))
-                        && eligible(group)).toList();
+                        && eligible(group) && (!hybrid || lexicalMatch(question,group))).toList();
                 if (matches.size()!=1) return empty();
                 selected.put(resource.resourceId(),matches.getFirst());
                 documents.add(resources.findById(resource.resourceId()).orElseThrow());
@@ -118,17 +122,32 @@ public final class ApprovedRagPipeline {
         }
     }
     private ChatOfficialResourceSearchPort.SearchResult empty(){return new ChatOfficialResourceSearchPort.SearchResult(List.of(),false);}
-    private ChatOfficialResourceSearchPort.SearchResult exact(String question){
+    private boolean lexicalMatch(String question,RagChunkGroup group){
+        var query=lexical.prepare(question);
+        if(query.isEmpty()||!query.get().topic().equals(group.hazard()))return false;
+        var doc=resources.findById(group.resourceId()).orElseThrow();
+        group.verify(doc);
+        var scoped=new OfficialResourceDocument(doc.getResourceId(),doc.getAgencyName(),doc.getTitle(),doc.getSourceUrl(),
+                doc.getVersionLabel(),String.join("\n\n",group.texts()),doc.getCheckedAt());
+        return !lexical.select(query.get(),scoped).isEmpty();
+    }
+    private ChatOfficialResourceSearchPort.SearchResult exact(String question,boolean hybrid){
         try{
             var query=semantic.prepare(question);if(query.isEmpty())return empty();
             // No query embedding if all candidate documents/plans are unapproved or stale.
             var allowed=vectors.eligible(query.get().topic(),model,clock.instant()).stream().filter(this::eligible).toList();if(allowed.isEmpty())return empty();
             var validIds=new HashSet<UUID>();allowed.forEach(g->validIds.add(g.id()));
+            var lexicalIds=new HashSet<UUID>();
+            if(hybrid){
+                allowed.stream().filter(g->lexicalMatch(question,g)).forEach(g->lexicalIds.add(g.id()));
+                if(lexicalIds.isEmpty())return empty();
+            }
             double[] vector=EmbeddingPort.generate(embeddings,new EmbeddingPort.Request(model,EmbeddingPort.Purpose.QUERY,question,false,clock.instant().plus(queryBudget)),clock);
             var docs=new ArrayList<OfficialResourceDocument>();var selected=new LinkedHashMap<UUID,RagChunkGroup>();
             for(var hit:vectors.search(query.get().topic(),model,vector,clock.instant(),60)){
                 if(hit.distance()>maximumDistance)continue;
                 if(!validIds.contains(hit.group()))return empty();
+                if(hybrid&&!lexicalIds.contains(hit.group()))continue;
                 var group=vectors.group(hit.group(),model).orElseThrow();
                 if(group.paragraphs().stream().noneMatch(p->p.id().equals(hit.chunk())))return empty();
                 if(!group.hazard().equals(query.get().topic())||!eligible(group))return empty();

@@ -137,6 +137,34 @@ class OllamaChatClientTest {
             }
         }
     }
+    @Test void officialBackgroundRequestLeavesOneSlotForChat() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var blocked = new AtomicBoolean();
+        handler.set(exchange -> {
+            if (blocked.compareAndSet(false, true)) {
+                entered.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            respond(exchange, 200, validResponse("available"));
+        });
+        try (var client = client(Duration.ofSeconds(5)); var caller = Executors.newSingleThreadExecutor()) {
+            var active = caller.submit(() -> client.chatInBackground("policy", "background", SCHEMA, null));
+            try {
+                assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                assertFailure(() -> client.chatInBackground("policy", "background", SCHEMA, null), CAPACITY_EXCEEDED);
+                assertThat(client.chat("policy", "foreground", SCHEMA, null).content()).isEqualTo("available");
+            } finally {
+                release.countDown();
+            }
+            assertThat(active.get(3, TimeUnit.SECONDS).content()).isEqualTo("available");
+        }
+    }
+
     @Test void rejectsAnEmptyBody() {
         handler.set(exchange -> respond(exchange,200,""));
         try (var client = client(Duration.ofSeconds(3))) { assertFailure(() -> chat(client),EMPTY_RESPONSE); }

@@ -38,6 +38,7 @@ public class GuidanceCollectionWorker implements AutoCloseable {
     private final Duration timeout;
     private final Duration retry;
     private final int maxRetries;
+    @Autowired private org.springframework.core.env.Environment environment;
 
     @FunctionalInterface
     interface Fetch {
@@ -126,6 +127,10 @@ public class GuidanceCollectionWorker implements AutoCloseable {
 
     private void collect(Claim claim) {
         var source = claim.source();
+        if ("MOIS_API".equals(source.get("method"))) {
+            collectMois(claim);
+            return;
+        }
         if (!"HTML".equals(source.get("method"))) throw new CollectionFailure("API_CONTRACT_REQUIRED");
         var uri = OfficialGuidanceImporter.officialUri((String) source.get("source_url"));
         if (!OfficialGuidanceImporter.publisherMatches((String) source.get("agency_name"), uri))
@@ -203,6 +208,41 @@ public class GuidanceCollectionWorker implements AutoCloseable {
         });
     }
 
+    private void collectMois(Claim claim) {
+        if (!"MOIS_NATURAL_GUIDANCE_API".equals(claim.key())) throw new CollectionFailure("MOIS_SOURCE_INVALID");
+        String key=environment.getProperty("SAFETYDATA_NATURAL_GUIDANCE_KEY","");
+        int limit=environment.getProperty("EODIISSEO_GUIDANCE_MOIS_DAILY_LIMIT",Integer.class,100);
+        if(limit<1)throw new CollectionFailure("MOIS_QUOTA_DISABLED");
+        Instant deadline=clock.instant().plus(timeout);
+        var snapshot=MoisGuidanceSnapshot.collect(key,timeout,(uri,ignored,etag,modified)->{
+            Duration remaining=Duration.between(clock.instant(),deadline);
+            if(remaining.toMillis()<1)throw new CollectionFailure("MOIS_SNAPSHOT_TIMEOUT");
+            return fetch.get(uri,remaining,null,null);
+        },()->tx.executeWithoutResult(status->{
+            var day=java.sql.Date.valueOf(LocalDate.now(clock.withZone(ZoneId.of("Asia/Seoul"))));
+            if(db.update("""
+                    insert into guidance_api_daily_usage values(?,?,1)
+                    on conflict(source_key,korea_day) do update set calls=guidance_api_daily_usage.calls+1
+                    where guidance_api_daily_usage.calls<?
+                    """,claim.key(),day,limit)!=1)throw new CollectionFailure("MOIS_DAILY_LIMIT");
+        }));
+        tx.executeWithoutResult(status->{
+            var source=fenced(claim);
+            if(source==null)return;
+            Instant now=clock.instant();
+            if(db.update("insert into guidance_api_snapshot values(?,?,?,?) on conflict do nothing",
+                    claim.key(),snapshot.hash(),snapshot.count(),now)==1){
+                int page=0;
+                for(byte[] raw:snapshot.pages()){
+                    String hash=OfficialGuidanceImporter.sha(raw);
+                    db.update("insert into guidance_collection_raw values(?,?,?,?) on conflict do nothing",claim.key(),hash,raw,now);
+                    db.update("insert into guidance_api_snapshot_page values(?,?,?,?)",claim.key(),snapshot.hash(),++page,hash);
+                }
+            }
+            confirm(claim.key(),source,"API_ARCHIVED_PENDING_CONTRACT",new OfficialHttp.HeadersReply(200,new byte[0],List.of()));
+        });
+    }
+
     private void supersede(URI uri, UUID current, Instant now) {
         var old = db.rows("""
                 select resource_id from official_resource where source_url=? and resource_id is distinct from ?::uuid
@@ -251,6 +291,10 @@ public class GuidanceCollectionWorker implements AutoCloseable {
             int failures = ((Number) source.get("consecutive_failures")).intValue();
             Duration interval = Duration.ofSeconds(((Number) source.get("interval_seconds")).longValue());
             Instant next = now.plus(failures < maxRetries ? retry : interval);
+            if ("MOIS_DAILY_LIMIT".equals(code)||"MOIS_RESULT_22".equals(code)) {
+                ZoneId zone=ZoneId.of("Asia/Seoul");
+                next=LocalDate.ofInstant(now,zone).plusDays(1).atStartOfDay(zone).toInstant();
+            }
             if (retryAfter != null && retryAfter.isAfter(next)) next = retryAfter;
             db.update("""
                     update guidance_collection_source set attempt_token=null,last_status='FAILED',last_error=?,

@@ -5,7 +5,13 @@ import java.util.List;
 import java.util.Objects;
 
 /** API-CHAT-001 success keys. Source URLs remain internal until the wire contract is clarified. */
-public record ChatResponse(AnswerType answerType, String answer, List<Source> sources, Instant generatedAt) {
+public record ChatResponse(AnswerType answerType, String answer, List<Source> sources, Instant generatedAt,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        java.util.UUID conversationId) {
+
+    public ChatResponse(AnswerType answerType, String answer, List<Source> sources, Instant generatedAt) {
+        this(answerType, answer, sources, generatedAt, null);
+    }
 
     public ChatResponse {
         Objects.requireNonNull(answerType);

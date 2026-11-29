@@ -88,6 +88,9 @@ class GuidanceCollectionVectorPostgresTest {
                     body+" 추가 문장.",EmbeddingPort.sha(body+" 추가 문장."),"next-revision",false),model).isEmpty());
             var query="지진이 나면 어떻게 행동하나요?";
             assertEquals(1,pipeline.approvedVectorSearch().search(query).resources().size());
+            assertEquals(1,pipeline.approvedHybridSearch().search("지진 행동요령").resources().size());
+            assertTrue(pipeline.approvedHybridSearch().search("호우 행동요령").resources().isEmpty());
+            assertTrue(pipeline.approvedHybridSearch().search("지진 보험료는 어떻게 계산하나요?").resources().isEmpty());
             sql.update("update guidance_collection_group_review set revoked_at=now() where group_id=?",group);
             assertTrue(pipeline.approvedVectorSearch().search(query).resources().isEmpty());
             sql.update("update guidance_collection_source set rights_valid_until=now() where source_key=?",sourceKey);
