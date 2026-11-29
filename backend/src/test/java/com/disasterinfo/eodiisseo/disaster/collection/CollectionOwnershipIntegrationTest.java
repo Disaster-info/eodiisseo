@@ -71,7 +71,7 @@ class CollectionOwnershipIntegrationTest {
             }
         };
         var writer=new CollectionRecordWriter(db,JsonMapper.builder().build(),
-            new com.disasterinfo.eodiisseo.disaster.service.DisasterService(db));
+            org.mockito.Mockito.mock(com.disasterinfo.eodiisseo.disaster.service.VerifiedIncidentService.class));
         return new CollectionService(shared,client,writer,manager,clock,true);
     }
     LocalDate day(){return LocalDate.now(clock.withZone(ZoneId.of("Asia/Seoul"))).minusDays(1);}

@@ -35,11 +35,19 @@ $review=@(foreach($source in $candidates){
                 $bytes=[Text.Encoding]::UTF8.GetBytes($paragraph)
                 $sha=[BitConverter]::ToString($hasher.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()
             } finally {$hasher.Dispose()}
-            [ordered]@{id="$($source.hazard)-$($i+1)-$listNo"; heading=$heading; locator="heading[$($i+1)] > comm-list[$listNo]"; text=$paragraph; sha256=$sha}
+            [ordered]@{
+                id="$($source.hazard)-$($i+1)-$listNo"
+                heading=$heading
+                locator="heading[$($i+1)] > comm-list[$listNo]"
+                text=$paragraph
+                sha256=$sha
+                review='PENDING_CONTENT_REVIEW'
+                mandatoryContextGroup=$null
+            }
         }
     })
     if(!$paragraphs.Count){throw "Review paragraph extraction failed for $($source.hazard)"}
-    [ordered]@{hazard=$source.hazard; agency='행정안전부 국민안전24'; sourceUrl=$source.sourceUrl; sourceFile=$source.file; sourceSha256=$source.sha256; retrievedUtc=$source.retrievedUtc; effectiveDate=$null; revision=$source.sha256; license='PENDING_RIGHTS_REVIEW'; review='PENDING_RIGHTS_AND_CONTENT_REVIEW'; extractionVersion='safekorea-comm-list-review-v1'; paragraphs=$paragraphs}
+    [ordered]@{hazard=$source.hazard; agency='행정안전부 국민안전24'; sourceUrl=$source.sourceUrl; sourceFile=$source.file; sourceSha256=$source.sha256; retrievedUtc=$source.retrievedUtc; effectiveDate=$null; revision=$source.sha256; license='PENDING_RIGHTS_REVIEW'; licenseEvidenceUrl=$null; review='PENDING_RIGHTS_AND_CONTENT_REVIEW'; extractionVersion='safekorea-comm-list-review-v1'; paragraphs=$paragraphs}
 })
 [IO.File]::WriteAllText("$root/guidance-review-paragraphs.json",(ConvertTo-Json -InputObject $review -Depth 10))
 $review | ForEach-Object { "$($_.hazard): $($_.paragraphs.Count)" }

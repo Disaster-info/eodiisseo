@@ -4,6 +4,8 @@ import com.disasterinfo.eodiisseo.collection.client.PublicCollectionClient;
 import com.disasterinfo.eodiisseo.collection.repository.CollectionRepository;
 import com.disasterinfo.eodiisseo.collection.service.*;
 import com.disasterinfo.eodiisseo.disaster.service.DisasterService;
+import com.disasterinfo.eodiisseo.disaster.service.DisasterRuntimeEvents;
+import com.disasterinfo.eodiisseo.disaster.service.VerifiedIncidentService;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.mock.env.MockEnvironment;
@@ -20,7 +22,8 @@ class LiveCollectionDatabaseIntegrationTest {
         var env=new MockEnvironment();System.getenv().forEach(env::setProperty);
         var json=new ObjectMapper();var client=new PublicCollectionClient(env,json,clock);
         assertEquals(4,client.configuredSources().size(),"All four provider credentials are required for this opt-in test");
-        var service=new CollectionService(new CollectionRepository(db),client,new CollectionRecordWriter(db,json,new DisasterService(db)),manager,clock,true);
+        var service=new CollectionService(new CollectionRepository(db),client,new CollectionRecordWriter(db, json, new VerifiedIncidentService(db, new DisasterService(db),
+                new DisasterRuntimeEvents(db), java.util.Optional.empty())),manager,clock,true);
         var batch=service.request(null,null,"LIVE",false);
         for(int i=0;i<4;i++)service.workOne();
         for(String endpoint:client.configuredSources().stream().sorted().toList()){

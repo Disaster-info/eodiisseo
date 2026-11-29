@@ -28,6 +28,9 @@ public final class JdbcRagVectorStore implements RagVectorStore {
         and (i.resource_id is null or (i.superseded_at is null and i.expires_at>?))
         """;
     public static Object[] filters(String hazard,EmbeddingPort.Model model,Instant now){return new Object[]{hazard,model.key(),Timestamp.from(now),Timestamp.from(now),Timestamp.from(now)};}
+    @Override public Optional<double[]> reuse(RagChunkGroup.Paragraph paragraph,EmbeddingPort.Model model){
+        return backend.reuse(paragraph,model);
+    }
     public Claim claim(RagChunkGroup group,EmbeddingPort.Model model){
         if(!available())throw new IllegalStateException("VECTOR_BACKEND_UNAVAILABLE");
         return tx.execute(status->{

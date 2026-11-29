@@ -71,20 +71,20 @@ public class OfficialDisasterQueryService {
             requireVerifiedEmptyList(type);
             return new VerifiedList(rows, "LATEST");
         }
-        return new VerifiedList(rows, haveCurrentListCoverage(rows)
-                ? ("EARTHQUAKE".equals(type) ? "LATEST" : "PARTIAL_COVERAGE")
-                : "STALE_OR_UNVERIFIED");
+        long covered = countCurrentlyCovered(rows);
+        return new VerifiedList(rows, covered == 0 ? "STALE_OR_UNVERIFIED"
+                : covered == rows.size() && "EARTHQUAKE".equals(type) ? "LATEST" : "PARTIAL_COVERAGE");
     }
 
     public record VerifiedList(List<Map<String,Object>> rows, String dataStatus) {}
 
     public boolean hasCurrentCoverage(UUID disasterId) {
-        return haveCurrentListCoverage(List.of(Map.of("disaster_id", disasterId)));
+        return countCurrentlyCovered(List.of(Map.of("disaster_id", disasterId))) == 1;
     }
 
-    private boolean haveCurrentListCoverage(List<Map<String,Object>> rows) {
+    private long countCurrentlyCovered(List<Map<String,Object>> rows) {
         if (!db.tableExists("owned_collection_coverage") || !db.tableExists("owned_collection_cursor")) {
-            return false;
+            return 0;
         }
         var ids = new StringJoiner(",");
         rows.forEach(row -> ids.add(row.get("disaster_id").toString()));
@@ -117,7 +117,7 @@ public class OfficialDisasterQueryService {
                       ) latest where latest.content_hash=s.content_hash and latest.original_text=s.original_text
                         and latest.observed_at<=?), false)
                   )
-                """, ids.toString(), now.minus(freshness), now, now, now, today, today, today, now) == rows.size();
+                """, ids.toString(), now.minus(freshness), now, now, now, today, today, today, now);
     }
 
     /** A recent run alone cannot establish that the requested scope was searched. */
@@ -125,18 +125,27 @@ public class OfficialDisasterQueryService {
         String sourceKey = "EARTHQUAKE".equals(type) ? "KMA_EARTHQUAKE" : null;
         if (type != null && sourceKey == null)
             throw new DashboardException(DashboardException.Reason.DISASTER_COVERAGE_UNVERIFIED, "Provider coverage is unverified.");
-        var run = db.one("""
+        var runs = db.rows("""
                 select p.source_id, p.active source_active, p.collection_interval_minutes,
-                       r.run_id, r.status, r.finished_at collected_at
-                from collection_run r join data_source p using(source_id)
-                where r.mode='LIVE' and p.source_kind='DISASTER' and (cast(? as text) is null or p.endpoint_key=?)
-                order by r.started_at desc,r.run_id desc limit 1
+                       r.run_id, r.status, r.finished_at collected_at, r.records_received
+                from data_source p left join lateral (
+                    select run_id,status,finished_at,records_received from collection_run
+                    where source_id=p.source_id and mode='LIVE' order by started_at desc,run_id desc limit 1
+                ) r on true
+                where p.active and p.source_kind='DISASTER' and (cast(? as text) is null or p.endpoint_key=?)
                 """, sourceKey, sourceKey);
-        if (run == null)
+        if (runs.stream().noneMatch(run -> run.get("run_id") != null))
             throw new DashboardException(DashboardException.Reason.DISASTER_COLLECTION_NOT_STARTED, "Official collection has not run.");
-        if ("FAILED".equals(run.get("status")))
+        if (runs.stream().filter(run -> run.get("run_id") != null).allMatch(run -> "FAILED".equals(run.get("status"))))
             throw new DashboardException(DashboardException.Reason.DISASTER_COLLECTION_FAILED, "Official collection failed.");
-        if (sourceKey != null && "SUCCESS".equals(run.get("status")) && latest(run)
+        long successes = runs.stream().filter(run -> "SUCCESS".equals(run.get("status"))).count();
+        if (successes > 0 && successes < runs.size())
+            throw new DashboardException(DashboardException.Reason.DISASTER_COLLECTION_PARTIAL, "Only some providers completed collection.");
+        if (runs.stream().allMatch(run -> "SUCCESS".equals(run.get("status")) && !recent(run)))
+            throw new DashboardException(DashboardException.Reason.DISASTER_COLLECTION_STALE, "Official collection is stale.");
+        var run = runs.getFirst();
+        if (sourceKey != null && runs.size() == 1 && "SUCCESS".equals(run.get("status")) && recent(run)
+                && run.get("records_received") instanceof Number received && received.longValue() == 0
                 && db.tableExists("owned_collection_coverage") && db.tableExists("owned_collection_cursor")) {
             var today = java.sql.Date.valueOf(LocalDate.ofInstant(clock.instant(), ZoneId.of("Asia/Seoul")));
             if (db.count("""
@@ -251,11 +260,19 @@ public class OfficialDisasterQueryService {
     public List<Map<String,Object>> ended(Instant cutoff) {
         return db.rows("select disaster_id,status,ended_at from disaster where data_origin='OFFICIAL' and status in ('ENDED','LIFTED') and ended_at<=? order by disaster_id",cutoff);
     }
-    public boolean latest(Map<String,Object> source) {
+    private boolean recent(Map<String,Object> source) {
         Instant collected=OwnedDatabase.instant(source.get("collected_at"));
-        if(!Boolean.TRUE.equals(source.get("source_active")) || collected==null || collected.isAfter(clock.instant())
-                || collected.isBefore(clock.instant().minus(source.get("collection_interval_minutes") instanceof Number minutes && minutes.longValue()>0
-                    ? Duration.ofMinutes(minutes.longValue()).compareTo(freshness)<0?Duration.ofMinutes(minutes.longValue()):freshness : freshness)))return false;
+        Instant now = clock.instant();
+        Duration limit = freshness;
+        if (source.get("collection_interval_minutes") instanceof Number minutes && minutes.longValue() > 0) {
+            Duration interval = Duration.ofMinutes(minutes.longValue());
+            if (interval.compareTo(limit) < 0) limit = interval;
+        }
+        return Boolean.TRUE.equals(source.get("source_active")) && collected != null
+                && !collected.isAfter(now) && !collected.isBefore(now.minus(limit));
+    }
+    public boolean latest(Map<String,Object> source) {
+        if (!recent(source)) return false;
         var last=db.one("select run_id,status from collection_run where source_id=? and mode='LIVE' order by started_at desc,run_id desc limit 1",source.get("source_id"));
         if(last!=null && db.tableExists("owned_collection_page") && db.count("select count(*) from owned_collection_page where run_id=?",last.get("run_id"))>0){
             // A completed historical/snapshot fetch is not evidence of current, gap-free coverage.

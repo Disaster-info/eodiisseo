@@ -47,7 +47,13 @@ public class DatabaseResourceApproval implements ResourceApprovalPort {
     private boolean importCurrent(UUID id,Instant now) {
         if(!db.tableExists("owned_resource_import"))return true;
         var row=db.one("select superseded_at,expires_at from owned_resource_import where resource_id=?",id);
-        return row==null || (row.get("superseded_at")==null && now.isBefore(OwnedDatabase.instant(row.get("expires_at"))));
+        if(row!=null && (row.get("superseded_at")!=null || !now.isBefore(OwnedDatabase.instant(row.get("expires_at")))))return false;
+        if(!db.tableExists("guidance_collection_revision"))return true;
+        return db.count("""
+                select count(*) from guidance_collection_revision r join guidance_collection_source s using(source_key)
+                where r.resource_id=? and not coalesce(s.enabled and s.current_resource_id=r.resource_id
+                    and length(trim(s.rights_evidence))>0 and s.rights_valid_until>?,false)
+                """,id,now)==0;
     }
     private void requireReviewer(MemberPrincipal member) {
         if(member==null)throw ApiProblem.unauthorized();

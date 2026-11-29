@@ -9,6 +9,8 @@ import com.disasterinfo.eodiisseo.collection.domain.CollectedRecord;
 import com.disasterinfo.eodiisseo.collection.repository.CollectionRepository;
 import com.disasterinfo.eodiisseo.collection.service.*;
 import com.disasterinfo.eodiisseo.disaster.service.DisasterService;
+import com.disasterinfo.eodiisseo.disaster.service.DisasterRuntimeEvents;
+import com.disasterinfo.eodiisseo.disaster.service.VerifiedIncidentService;
 import com.disasterinfo.eodiisseo.location.repository.LocationRepository;
 import com.disasterinfo.eodiisseo.location.service.LocationService;
 import java.time.*;
@@ -29,7 +31,12 @@ class DomainDatabaseIntegrationTest {
     @AfterAll static void stop(){dropOnlyCreatedDatabase();}
     private LocationService locations(){return new LocationService(new LocationRepository(db),clock);}
     private AreaService areas(){return new AreaService(new AreaRepository(db),clock);}
-    private CollectionRecordWriter writer(){return new CollectionRecordWriter(db,new ObjectMapper(),new DisasterService(db));}
+    private CollectionRecordWriter writer(){return new CollectionRecordWriter(db,new ObjectMapper(), new VerifiedIncidentService(db, new DisasterService(db),
+            new DisasterRuntimeEvents(db), Optional.empty()));}
+    private void seedEarthquake(String key, Map<String,Object> payload) {
+        tx.executeWithoutResult(s -> new DisasterService(db).earthquake(QUAKE, key, payload,
+                new ObjectMapper().writeValueAsString(payload), clock.instant()));
+    }
     private CollectionService collections(CollectionClient client){return new CollectionService(new CollectionRepository(db),client,writer(),manager,clock,true);}
     private String region(){String code=UUID.randomUUID().toString().substring(0,8);db.update("insert into admin_area(area_code,name,level,active) values(?,'test region','SIGUNGU',true)",code);return code;}
 
@@ -98,7 +105,7 @@ class DomainDatabaseIntegrationTest {
     }
     @Test void earthquakeProjectionUsesOccurrenceAndDoesNotInventSeverityOrImpact(){
         String key=UUID.randomUUID().toString();var record=new CollectedRecord(key,Map.of("tmEqk","20261030120000","tmFc","202610301210","lat",37.0,"lon",127.0,"loc","[TEST] location","mt",3.0));
-        tx.execute(s->writer().save(QUAKE,"KMA_EARTHQUAKE",List.of(record),clock.instant()));
+        seedEarthquake(key, record.payload());
         var source=db.one("select * from source_disaster where source_id=? and source_record_key=?",QUAKE,key);UUID disaster=(UUID)source.get("disaster_id");
         var row=db.one("select * from disaster where disaster_id=?",disaster);
         assertEquals(Instant.parse("2026-10-30T03:00:00Z"),OwnedDatabase.instant(row.get("occurred_at")));
@@ -130,7 +137,7 @@ class DomainDatabaseIntegrationTest {
     @Test void disasterAdapterUsesOfficialImpactPriorityAndKeepsUnknownSeverity(){
         UUID actor=member();tx.execute(s->locations().consent(actor,true));tx.execute(s->locations().update(actor,37.5,126.5));
         String key=UUID.randomUUID().toString();var record=new CollectedRecord(key,Map.of("tmEqk","20261030120000","lat",37.5,"lon",126.5,"loc","[TEST]"));
-        tx.execute(s->writer().save(QUAKE,"KMA_EARTHQUAKE",List.of(record),clock.instant()));
+        seedEarthquake(key, record.payload());
         var src=db.one("select * from source_disaster where source_id=? and source_record_key=?",QUAKE,key);UUID disaster=(UUID)src.get("disaster_id");
         var reader=new com.disasterinfo.eodiisseo.disaster.adapter.NormalizedDisasterReader(db,new com.disasterinfo.eodiisseo.group.repository.GroupRepository(db),new com.disasterinfo.eodiisseo.area.adapter.AreaNotificationInterestAreas(db),clock,300);
         var query=new com.disasterinfo.eodiisseo.dashboard.DashboardQuery(null,null,null).validate();
@@ -166,6 +173,9 @@ class DomainDatabaseIntegrationTest {
         CollectionClient client=mock(CollectionClient.class);when(client.configuredSources()).thenReturn(Set.of("KMA_EARTHQUAKE"));
         when(client.fetch(anyString(),any())).thenReturn(List.of(record));
         var service=collections(client);service.request(member(),"KMA_EARTHQUAKE","LIVE",false);service.workOne();
+        assertEquals(1, db.count("select count(*) from collection_raw_record where source_id=? and source_record_key=?", QUAKE, key));
+        assertEquals(0, db.count("select count(*) from source_disaster where source_id=? and source_record_key=?", QUAKE, key));
+        seedEarthquake(key, record.payload());
         UUID id=(UUID)db.one("select disaster_id from source_disaster where source_id=? and source_record_key=?",QUAKE,key).get("disaster_id");
         var reader=new com.disasterinfo.eodiisseo.disaster.adapter.JdbcDisasterQueryReader(db,clock);
         var criteria=new com.disasterinfo.eodiisseo.dashboard.dto.DisasterListQuery(null,null).validate();
@@ -173,7 +183,7 @@ class DomainDatabaseIntegrationTest {
         assertTrue(reader.findDisasters(criteria).entries().stream().anyMatch(e->e.disaster().disasterId().equals(id)));
         var detail=reader.findDisaster(id).orElseThrow().response();
         assertEquals("LATEST",detail.dataStatus());assertNull(detail.severity());assertTrue(detail.officialContent().contains("[TEST] first"));
-        tx.execute(s->writer().save(QUAKE,"KMA_EARTHQUAKE",List.of(new CollectedRecord(key,Map.of("tmEqk","20261030120000","lat",37.5,"lon",127.0,"loc","[TEST] corrected"))),clock.instant()));
+        seedEarthquake(key, Map.of("tmEqk","20261030120000","lat",37.5,"lon",127.0,"loc","[TEST] corrected"));
         assertTrue(reader.findDisaster(id).orElseThrow().response().title().contains("corrected"));
         when(client.fetch(anyString(),any())).thenThrow(new IllegalStateException("test failure"));
         service.request(member(),"KMA_EARTHQUAKE","LIVE",false);service.workOne();
@@ -184,6 +194,7 @@ class DomainDatabaseIntegrationTest {
             assertFalse(reader.findDisasters(criteria).entries().stream().anyMatch(e->e.disaster().disasterId().equals(id)));
         } catch (com.disasterinfo.eodiisseo.dashboard.DashboardException unavailable) {
             assertTrue(java.util.Set.of("DISASTER_COLLECTION_NOT_STARTED","DISASTER_COLLECTION_FAILED",
+                    "DISASTER_COLLECTION_PARTIAL", "DISASTER_COLLECTION_STALE",
                     "DISASTER_COVERAGE_UNVERIFIED").contains(unavailable.reason().name()));
         }
         var ended=new com.disasterinfo.eodiisseo.dashboard.dto.DisasterListQuery("EARTHQUAKE","ENDED").validate();

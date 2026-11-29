@@ -3,7 +3,8 @@ package com.disasterinfo.eodiisseo.collection.service;
 import com.disasterinfo.eodiisseo.auth.repository.OwnedDatabase;
 import com.disasterinfo.eodiisseo.auth.service.AuthService;
 import com.disasterinfo.eodiisseo.collection.domain.CollectedRecord;
-import com.disasterinfo.eodiisseo.disaster.service.DisasterService;
+import com.disasterinfo.eodiisseo.disaster.collection.OfficialProviderClient.Provider;
+import com.disasterinfo.eodiisseo.disaster.service.VerifiedIncidentService;
 import java.time.Instant;
 import java.util.*;
 import org.springframework.context.annotation.Profile;
@@ -12,8 +13,8 @@ import tools.jackson.databind.ObjectMapper;
 
 @Component @Profile("!test")
 public class CollectionRecordWriter {
-    private final OwnedDatabase db;private final ObjectMapper json;private final DisasterService disasters;
-    public CollectionRecordWriter(OwnedDatabase db,ObjectMapper json,DisasterService disasters){this.db=db;this.json=json;this.disasters=disasters;}
+    private final OwnedDatabase db;private final ObjectMapper json;private final VerifiedIncidentService incidents;
+    public CollectionRecordWriter(OwnedDatabase db,ObjectMapper json,VerifiedIncidentService incidents){this.db=db;this.json=json;this.incidents=incidents;}
     public int save(UUID source,String endpoint,List<CollectedRecord> records,Instant now){
         for(var record:records){
             String raw=json.writeValueAsString(canonical(record.payload()));String hash=AuthService.hash(raw);
@@ -25,7 +26,7 @@ public class CollectionRecordWriter {
                 int version=(int)db.count("select count(*) from collection_raw_revision where record_id=?",id)+1;
                 db.update("insert into collection_raw_revision values(?,?,?::jsonb,?,?)",id,version,raw,hash,now);
             }
-            if(endpoint.equals("KMA_EARTHQUAKE"))disasters.earthquake(source,record.key(),record.payload(),raw,now);
+            if(endpoint.equals("KMA_EARTHQUAKE"))incidents.normalize(source,Provider.EARTHQUAKE,record.payload(),raw,now);
             if(endpoint.equals("SAFETYDATA_EARTHQUAKE_SHELTER"))shelter(source,record,raw,now);
         }
         return records.size();

@@ -73,7 +73,9 @@ public final class ApprovedRagPipeline {
             Instant deadline=clock.instant().plus(budget);var results=new ArrayList<double[]>();
             for(var paragraph:group.paragraphs()){
                 if(!eligible(group))throw new IllegalStateException("APPROVAL_CHANGED");
-                results.add(EmbeddingPort.generate(embeddings,new EmbeddingPort.Request(model,EmbeddingPort.Purpose.DOCUMENT,paragraph.text(),false,deadline),clock));
+                results.add(vectors.reuse(paragraph,model).orElseGet(() ->
+                        EmbeddingPort.generate(embeddings,new EmbeddingPort.Request(model,EmbeddingPort.Purpose.DOCUMENT,
+                                paragraph.text(),false,deadline),clock)));
             }
             vectors.commit(group,model,claim,results,()->eligible(group));return "READY";
         }catch(RuntimeException invalid){vectors.fail(group,model,claim,"INDEXING_FAILED");return "INDEXING_FAILED";}

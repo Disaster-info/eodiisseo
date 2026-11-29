@@ -36,10 +36,23 @@ class RagVectorConfiguration {
         RankedRagIndex.assertSchema(sql);
         var vectors = new JdbcRagVectorStore(sql, transactions, new PgVectorBackend(sql), clock);
         var embedding = LocalOllamaEmbedding.forApprovedPipeline(ollama, model, clock);
-        RagChunkGroup.PlanReview plans = (id, fingerprint, hash, now) -> Boolean.TRUE.equals(sql.queryForObject(
-                "select exists(select 1 from rag_vector_plan where group_id=? and revision_fingerprint=? "
-                        + "and manifest_hash=? and " + CURRENT_PLAN + ")",
-                Boolean.class, id, fingerprint, hash, Timestamp.from(now), Timestamp.from(now)));
+        boolean collectedReviews = Boolean.TRUE.equals(sql.queryForObject(
+                "select to_regclass('guidance_collection_plan_binding') is not null", Boolean.class));
+        String collectedGuard = collectedReviews ? """
+                and not exists(
+                    select 1 from guidance_collection_plan_binding b join guidance_collection_group_review g using(group_id)
+                    where b.group_id=p.group_id and (g.revoked_at is not null or g.reviewed_at>? or g.valid_until<=?
+                       or b.manifest_hash<>p.manifest_hash or b.review_snapshot<>(to_jsonb(g)-'revoked_at'-'plan_error'))
+                )
+                """ : "";
+        String planSql = "select exists(select 1 from rag_vector_plan p where group_id=? and revision_fingerprint=? "
+                + "and manifest_hash=? and " + CURRENT_PLAN + collectedGuard + ")";
+        RagChunkGroup.PlanReview plans = (id, fingerprint, hash, now) -> {
+            Timestamp instant = Timestamp.from(now);
+            Object[] args = collectedReviews ? new Object[]{id,fingerprint,hash,instant,instant,instant,instant}
+                    : new Object[]{id,fingerprint,hash,instant,instant};
+            return Boolean.TRUE.equals(sql.queryForObject(planSql, Boolean.class, args));
+        };
         return new ApprovedRagPipeline(resources, approvals, plans, vectors, embedding, model, clock,
                 distance, Duration.parse(queryBudget));
     }
@@ -52,8 +65,9 @@ class RagVectorConfiguration {
 
     @Bean
     @ConditionalOnProperty(name = "eodiisseo.ai.vector.indexer.enabled", havingValue = "true")
-    RankedRagIndex rankedRagIndex(ApprovedRagPipeline pipeline, JdbcTemplate sql, Clock clock) {
-        return new RankedRagIndex(pipeline, sql, clock);
+    RankedRagIndex rankedRagIndex(ApprovedRagPipeline pipeline, JdbcTemplate sql, Clock clock,
+            PlatformTransactionManager manager, OfficialResourceStore resources, ResourceApprovalPort approvals) {
+        return new RankedRagIndex(pipeline, sql, clock, new GuidanceCollectionPlans(sql, manager, resources, approvals, clock));
     }
 
     @Bean(defaultCandidate = false)
@@ -64,7 +78,7 @@ class RagVectorConfiguration {
         return scheduler;
     }
 
-    record RankedRagIndex(ApprovedRagPipeline pipeline, JdbcTemplate sql, Clock clock) {
+    record RankedRagIndex(ApprovedRagPipeline pipeline, JdbcTemplate sql, Clock clock, GuidanceCollectionPlans guidancePlans) {
         private static final JsonMapper JSON = JsonMapper.builder().build();
         private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(RankedRagIndex.class);
 
@@ -76,6 +90,11 @@ class RagVectorConfiguration {
 
         @Scheduled(fixedDelayString = "${EODIISSEO_AI_VECTOR_INDEX_DELAY_MS:30000}", scheduler = "ragIndexScheduler")
         public void indexApprovedPlans() {
+            try {
+                guidancePlans.registerReviewed();
+            } catch (RuntimeException failure) {
+                LOG.warn("Guidance plan registration failed type={}", failure.getClass().getSimpleName());
+            }
             Timestamp now = Timestamp.from(clock.instant());
             var plans = sql.queryForList("""
                     select p.group_id, p.manifest_json, p.manifest_hash from rag_vector_plan p

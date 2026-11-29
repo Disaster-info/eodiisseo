@@ -60,7 +60,7 @@ class OfficialCollectionProjectionPostgresTest {
         @Bean VerifiedWarningImpactReader impactReader(OwnedDatabase db,Fixture fixture){return new VerifiedWarningImpactReader(db,Optional.of(fixture));}
         @Bean OfficialImpactAreaSynchronizer impactSync(OwnedDatabase db,VerifiedWarningImpactReader reader){return new OfficialImpactAreaSynchronizer(db,reader);}
         @Bean OfficialRecordNormalizer normalizer(OwnedDatabase db,DisasterService service,DisasterRuntimeEvents events,VerifiedIncidentService incidents){return new OfficialRecordNormalizer(db,service,events,incidents);}
-        @Bean CollectionRecordWriter shelterWriter(OwnedDatabase db,DisasterService service){return new CollectionRecordWriter(db,JSON,service);}
+        @Bean CollectionRecordWriter shelterWriter(OwnedDatabase db){return new CollectionRecordWriter(db,JSON,org.mockito.Mockito.mock(com.disasterinfo.eodiisseo.disaster.service.VerifiedIncidentService.class));}
     }
     static class Fixture implements ProjectionAdmissionPort,VerifiedIncidentLinkPort,OfficialWarningAreaMappingPort {
         final java.util.concurrent.atomic.AtomicInteger httpCalls=new java.util.concurrent.atomic.AtomicInteger();

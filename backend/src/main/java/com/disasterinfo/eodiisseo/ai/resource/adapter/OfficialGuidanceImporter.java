@@ -78,7 +78,13 @@ public class OfficialGuidanceImporter {
             sessions.runWithActiveSession(actor.memberId(),actor.sessionId(),()->{
                 requireOps(actor);
                 db.rows("select pg_advisory_xact_lock(hashtextextended(?,0))","guidance:"+url);
-                var existing=db.one("select resource_id from owned_resource_import where source_url=? and content_sha256=?",url,hash);
+                if(db.tableExists("guidance_collection_source") &&
+                        db.count("select count(*) from guidance_collection_source where source_url=? and enabled",url)>0)
+                    throw new IllegalArgumentException("Source is managed by automatic guidance collection");
+                var existing=db.one("""
+                    select resource_id from owned_resource_import where source_url=? and content_sha256=?
+                    order by superseded_at nulls first,fetched_at desc,resource_id limit 1
+                    """,url,hash);
                 if(existing!=null){result[0]=store.findById((UUID)existing.get("resource_id")).orElseThrow();return;}
                 // Lock document rows in the same order used by human review; a stale review cannot race publication.
                 var prior=db.rows("select r.resource_id from official_resource r where r.source_url=? order by r.resource_id for update of r",url);
@@ -86,7 +92,7 @@ public class OfficialGuidanceImporter {
                     db.update("update ai_resource_review set revoked_at=? where resource_id=?",now,row.get("resource_id"));
                     db.update("update owned_resource_import set superseded_at=coalesce(superseded_at,?) where resource_id=?",now,row.get("resource_id"));
                 }
-                var doc=new OfficialResourceDocument(UUID.randomUUID(),publisherFor(source),title,url,"sha256:"+hash,body,now);
+                var doc=revision(source,title,hash,body,now);
                 result[0]=store.append(doc);
                 db.update("insert into owned_resource_import(resource_id,source_url,content_sha256,raw_body,media_type,fetched_at,expires_at) values(?,?,?,?,?,?,?)",
                     doc.getResourceId(),url,hash,raw,"text/html; charset=UTF-8",now,expires);
@@ -146,5 +152,8 @@ public class OfficialGuidanceImporter {
             return body;
         }catch(IOException e){throw new IllegalArgumentException("Official HTML must be valid UTF-8");}
     }
-    private static String sha(byte[] raw){try{return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(raw));}catch(Exception e){throw new IllegalStateException();}}
+    static OfficialResourceDocument revision(URI source,String title,String hash,String body,Instant now){
+        return new OfficialResourceDocument(UUID.randomUUID(),publisherFor(source),title,source.toString(),"sha256:"+hash,body,now);
+    }
+    static String sha(byte[] raw){try{return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(raw));}catch(Exception e){throw new IllegalStateException();}}
 }

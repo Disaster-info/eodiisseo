@@ -9,10 +9,12 @@ public interface RagVectorStore {
         boolean available();
         void put(UUID chunk,EmbeddingPort.Model model,double[] vector);
         boolean contains(UUID chunk,EmbeddingPort.Model model);
+        default Optional<double[]> reuse(RagChunkGroup.Paragraph paragraph,EmbeddingPort.Model model){return Optional.empty();}
         List<Hit> search(String hazard,EmbeddingPort.Model model,double[] query,Instant now,int limit);
     }
     boolean available();
     Claim claim(RagChunkGroup group,EmbeddingPort.Model model);
+    default Optional<double[]> reuse(RagChunkGroup.Paragraph paragraph,EmbeddingPort.Model model){return Optional.empty();}
     void commit(RagChunkGroup group,EmbeddingPort.Model model,Claim claim,List<double[]> values,BooleanSupplier approved);
     void fail(RagChunkGroup group,EmbeddingPort.Model model,Claim claim,String code);
     Optional<RagChunkGroup> group(UUID id,EmbeddingPort.Model model);
