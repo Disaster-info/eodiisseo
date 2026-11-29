@@ -342,10 +342,74 @@ class OwnedRuntimeSeparationIntegrationTest {
                 "conversationId", mapper.readTree(reviewed.body()).path("conversationId").asText()));
         assertThat(follow.statusCode()).isEqualTo(200);
         assertThat(follow.body()).contains("지진 대피 테스트 Fixture");
+        var inFlight = actor();
+        var consent = app.getBean(ExternalAiConsentService.class);
+        consent.record(inFlight.memberId(), inFlight.sessionId(), true);
+        var fake = app.getBean(FakeChat.class);
+        int before = fake.calls.get();
+        fake.duringGeneration = () -> consent.record(inFlight.memberId(), inFlight.sessionId(), false);
+        try {
+            var response = http(inFlight, "POST", "/api/v1/ai/guidance", Map.of("question", raw));
+            assertThat(response.statusCode()).isEqualTo(200);
+            var body = mapper.readTree(response.body());
+            assertThat(body.path("answerType").asText()).isEqualTo("FALLBACK");
+            assertThat(body.path("answer").asText()).doesNotContain("Fixture");
+            assertThat(body.has("conversationId")).isFalse();
+            assertThat(fake.calls.get()).isEqualTo(before + 1);
+            assertThat(consent.localPersistenceRevoked(inFlight.memberId())).isTrue();
+            assertThat(chatStorage(inFlight)).containsExactly(0L, 0L, 0L);
+        } finally {
+            fake.duringGeneration = () -> {};
+        }
         approval.revoke(reviewer,resource);
         assertThat(http(member,"POST","/api/v1/ai/guidance",Map.of("question",raw)).body()).contains("FALLBACK");
         app.getBean(AuthService.class).withdraw(member);
         assertThat(sql.queryForObject("select count(*) from ai_answer where member_id=?",Long.class,member.memberId())).isZero();
+    }
+
+    @Test @Order(4) void urgentGuidanceAfterRefusalOrRevocationNeverStoresOrReusesContext() throws Exception {
+        var consent = app.getBean(ExternalAiConsentService.class);
+        var mapper = app.getBean(tools.jackson.databind.ObjectMapper.class);
+        var fake = app.getBean(FakeChat.class);
+        int calls = fake.calls.get();
+        String path = "/api/v1/ai/guidance";
+        String current = "실내에서 건물이 흔들려요. 지금 지진이에요";
+        var never = actor();
+        var absent = http(never, "POST", path, Map.of("question", current));
+        assertThat(absent.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(absent.body()).path("answerType").asText()).isEqualTo("FALLBACK");
+        assertThat(chatStorage(never)).containsExactly(1L, 1L, 0L);
+
+        var refused = actor();
+        consent.record(refused.memberId(), refused.sessionId(), false);
+        var revoked = actor();
+        consent.record(revoked.memberId(), revoked.sessionId(), true);
+        var old = http(revoked, "POST", path, Map.of("question", "산불 연기가 접근해요. 밖에 있어요"));
+        assertThat(old.statusCode()).isEqualTo(200);
+        String oldConversation = mapper.readTree(old.body()).path("conversationId").asText();
+        consent.record(revoked.memberId(), revoked.sessionId(), false);
+        for (var member : List.of(refused, revoked)) {
+            var before = chatStorage(member);
+            var response = http(member, "POST", path, Map.of("question", current + ". 근처 대피시설?",
+                    "conversationId", oldConversation, "location", Map.of("latitude", 37.5, "longitude", 127.0)));
+            assertThat(response.statusCode()).isEqualTo(200);
+            var body = mapper.readTree(response.body());
+            assertThat(body.path("answerType").asText()).isEqualTo("FALLBACK");
+            assertThat(body.path("answer").asText()).contains("탁자").doesNotContain("산불", "대피시설 후보");
+            assertThat(body.has("conversationId")).isFalse();
+            assertThat(chatStorage(member)).isEqualTo(before);
+        }
+        assertThat(fake.calls.get()).isEqualTo(calls);
+        assertThat(http(null, "POST", path, Map.of("question", current)).statusCode()).isEqualTo(401);
+        assertThat(http(refused, "POST", path, Map.of("question", "지진 대비 방법")).statusCode()).isEqualTo(500);
+    }
+
+    private List<Long> chatStorage(MemberPrincipal member) {
+        return List.of(sql.queryForObject("select count(*) from ai_answer where member_id=?", Long.class, member.memberId()),
+                sql.queryForObject("select count(*) from chat_situation_turn join ai_answer using(answer_id) where member_id=?",
+                        Long.class, member.memberId()),
+                sql.queryForObject("select count(*) from ai_answer_resource join ai_answer using(answer_id) where member_id=?",
+                        Long.class, member.memberId()));
     }
 
     @Test @Order(4) void situationalChatContinuesCorrectionsAndEnforcesOwnership() throws Exception {
@@ -1849,9 +1913,13 @@ class OwnedRuntimeSeparationIntegrationTest {
     }
     static class FakeChat implements ChatAnswerGenerationPort {
         volatile String lastQuestion;
+        final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        volatile Runnable duringGeneration = () -> {};
         public boolean isConfigured(){return true;}
         public GeneratedAnswer generate(GenerationRequest request){
             lastQuestion=request.question();
+            calls.incrementAndGet();
+            duringGeneration.run();
             return new GeneratedAnswer(request.evidence().getFirst().content(),List.of(request.evidence().getFirst().resourceId()),true,"test-chat");
         }
     }

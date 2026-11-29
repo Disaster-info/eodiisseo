@@ -276,6 +276,8 @@ final class SituationalGuidance {
     }
 
     private Reply addContext(UUID member, ChatRequest req, ChatSituation s, Reply base) {
+        var policy = consent.getIfAvailable();
+        if (policy != null && policy.localPersistenceRevoked(member)) return base;
         Reply result = base;
         if (s.official()) {
             if (s.hazards().contains(Hazard.EARTHQUAKE)) result = official(result, "KMA_EARTHQUAKE", "지진");

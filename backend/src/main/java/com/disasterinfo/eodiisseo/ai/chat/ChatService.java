@@ -110,19 +110,27 @@ public class ChatService {
         Instant requestedAt = clock.instant();
         ChatAuthenticationPort auth = requireAuthentication(authenticatedMemberId, verifiedServiceSessionId);
         String question = requireQuestion(request);
-        ChatAnswerStore store = requireStore();
-        ChatRetentionPolicy retentionPolicy = requireRetentionPolicy();
         if (!generatingMembers.add(authenticatedMemberId)) {
             throw new ChatException(ChatException.Reason.RATE_LIMITED, "A guidance request is already in progress.");
         }
         Outcome outcome;
+        ChatAnswerStore store;
+        ChatRetentionPolicy retentionPolicy;
         try {
+            var turn = new SituationalGuidance.Turn[1];
             if (situational != null) {
-                var turn = situational.prepare(authenticatedMemberId, request);
-                if (turn != null) {
-                    return requestSituational(authenticatedMemberId, verifiedServiceSessionId, request, question,
-                            requestedAt, auth, store, retentionPolicy, turn);
-                }
+                var local = new ChatResponse[1];
+                auth.runWithActiveSession(authenticatedMemberId, verifiedServiceSessionId, () -> {
+                    if (localPersistenceRevoked(authenticatedMemberId)) local[0] = transientGuidance(question, true);
+                    else turn[0] = situational.prepare(authenticatedMemberId, request);
+                });
+                if (local[0] != null) return local[0];
+            }
+            store = requireStore();
+            retentionPolicy = requireRetentionPolicy();
+            if (turn[0] != null) {
+                return requestSituational(authenticatedMemberId, verifiedServiceSessionId, request, question,
+                        requestedAt, auth, store, retentionPolicy, turn[0]);
             }
             outcome = generate(authenticatedMemberId, question, requestedAt.plus(responseLimit));
         } finally {
@@ -161,8 +169,11 @@ public class ChatService {
             Instant requestedAt, ChatAuthenticationPort auth, ChatAnswerStore store, ChatRetentionPolicy policy,
             SituationalGuidance.Turn turn) {
         var basic = SituationalGuidance.basic(turn.situation());
-        var privacyOutcome = fallback(Status.FALLBACK);
-        recheckPrivacy(member, question, privacyOutcome);
+        if (localPersistenceRevoked(member)) {
+            var local = new ChatResponse[1];
+            auth.runWithActiveSession(member, session, () -> local[0] = transientGuidance(question, false));
+            return local[0];
+        }
         Instant deadline = requestedAt.plus(responseLimit);
         var situation = turn.situation();
         Outcome supporting = null;
@@ -190,7 +201,10 @@ public class ChatService {
         var result = new ChatResponse[1];
         try {
             auth.runWithActiveSession(member, session, () -> {
-                recheckPrivacy(member, question, privacyOutcome);
+                if (localPersistenceRevoked(member)) {
+                    result[0] = transientGuidance(question, false);
+                    return;
+                }
                 java.util.function.Consumer<Boolean> persist = current -> {
                     var selected = (evidence == null || current) && situational.stillPermitted(member, reply) ? reply : basic;
                     var resources = List.<OfficialResource>of();
@@ -234,9 +248,29 @@ public class ChatService {
         return hazard + " " + String.join(" ", environments) + " 안전 행동요령";
     }
 
+    private ChatResponse transientGuidance(String question, boolean urgentOnly) {
+        // Only facts from this request are eligible. No conversation lookup or external context.
+        var fresh = ChatSituation.analyze(question, null);
+        if (urgentOnly ? !fresh.urgent() : !fresh.recognized()) throw persistenceDenied();
+        var reply = SituationalGuidance.basic(fresh);
+        LOG.info("situational guidance outcome=LOCAL_WITHOUT_STORAGE");
+        return new ChatResponse(AnswerType.FALLBACK, reply.answer(), reply.sources(), clock.instant());
+    }
+
+    private boolean localPersistenceRevoked(UUID member) {
+        try {
+            return promptPrivacy.isPresent() && promptPrivacy.orElseThrow().localPersistenceRevoked(member);
+        } catch (RuntimeException unavailable) {
+            throw persistenceDenied();
+        }
+    }
+
+    private static ChatException persistenceDenied() {
+        return new ChatException(ChatException.Reason.POLICY_UNRESOLVED, "AI persistence permission was withdrawn.");
+    }
+
     private void recheckPrivacy(UUID member,String question,Outcome outcome){
-        try{if(promptPrivacy.isPresent()&&promptPrivacy.orElseThrow().localPersistenceRevoked(member))throw new IllegalStateException();}
-        catch(RuntimeException denied){throw new ChatException(ChatException.Reason.POLICY_UNRESOLVED,"AI persistence permission was withdrawn.");}
+        if (localPersistenceRevoked(member)) throw persistenceDenied();
         if(outcome.approvedQuestion()==null)return; // Preserve the existing local-only fallback when outbound was never approved.
         try {
             var current=promptPrivacy.orElseThrow().minimizeLocally(member,question);
