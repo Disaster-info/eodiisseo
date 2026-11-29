@@ -2,6 +2,7 @@ package com.disasterinfo.eodiisseo.disaster.service;
 
 import com.disasterinfo.eodiisseo.auth.repository.OwnedDatabase;
 import com.disasterinfo.eodiisseo.auth.service.AuthService;
+import com.disasterinfo.eodiisseo.collection.domain.KmaEarthquakeNotice;
 import com.disasterinfo.eodiisseo.disaster.collection.*;
 import com.disasterinfo.eodiisseo.disaster.port.VerifiedIncidentLinkPort;
 import org.springframework.context.annotation.Profile;
@@ -25,6 +26,9 @@ public class VerifiedIncidentService {
         if(provider!=EARTHQUAKE && provider!=WILDFIRE_MESSAGES)throw new CollectionFailure("SOURCE_CONTRACT");
         if(!com.disasterinfo.eodiisseo.disaster.collection.OfficialProviderSources.active(db,source,provider))throw new CollectionFailure("SOURCE_CONTRACT");
         String unlinked=provider==EARTHQUAKE?"EARTHQUAKE_UNLINKED":"WILDFIRE_MESSAGE_UNLINKED";
+        if(provider==EARTHQUAKE && "FOREIGN".equals(KmaEarthquakeNotice.scope(Objects.toString(row.get("fcTp"),"")))
+                && "EXPLICITLY_NONE".equals(KmaEarthquakeNotice.impact(Objects.toString(row.get("rem"),""))))
+            return new OfficialRecordNormalizer.Result("FOREIGN_NOTICE_NO_DOMESTIC_IMPACT",null);
         String announcement;
         try{announcement=OfficialRecordNormalizer.identity(provider,row);}catch(IllegalArgumentException e){return new OfficialRecordNormalizer.Result("INVALID_FACTS",null);}
         String hash=AuthService.hash(original);

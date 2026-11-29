@@ -44,7 +44,7 @@ class CollectionOperationsPostgresTest {
         String url=System.getenv("EODIISSEO_AUDIT_JDBC_URL");if(!"jdbc:postgresql://127.0.0.1:55433/postgres".equals(url)||!"true".equals(System.getenv("EODIISSEO_AUDIT_DISPOSABLE")))throw new IllegalStateException("Approved disposable audit only");
         admin=new JdbcTemplate(new DriverManagerDataSource(url,"eodiisseo_audit",""));database="collection4a_"+UUID.randomUUID().toString().replace("-","");admin.execute("create database "+database);
         var ds=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:55433/"+database,"eodiisseo_audit","");
-        Flyway.configure().dataSource(ds).locations("classpath:db/migration","classpath:db/owned-runtime","classpath:db/collection-executor","classpath:db/collection-projection").load().migrate();
+        Flyway.configure().dataSource(ds).locations("classpath:db/migration","classpath:db/owned-runtime","classpath:db/collection-executor","classpath:db/collection-projection").target("2026111003").load().migrate();
         sql=new JdbcTemplate(ds);assertThrows(IllegalStateException.class,()->CollectionReadiness.requireSchema(sql),"Missing 4A migration must block preparation");upgradeSource=sql.queryForObject("select source_id from data_source where endpoint_key='KMA_EARTHQUAKE'",UUID.class);upgradeRun=UUID.randomUUID();
         sql.update("insert into collection_run(run_id,source_id,mode,started_at,status,trigger_type) values(?,?,'LIVE',now(),'RUNNING','MANUAL')",upgradeRun,upgradeSource);
         Flyway.configure().dataSource(ds).locations("classpath:db/migration","classpath:db/owned-runtime","classpath:db/collection-executor","classpath:db/collection-projection","classpath:db/collection-operations").load().migrate();

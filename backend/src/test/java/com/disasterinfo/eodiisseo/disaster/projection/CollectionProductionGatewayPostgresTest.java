@@ -30,7 +30,7 @@ class CollectionProductionGatewayPostgresTest {
   if(!"jdbc:postgresql://127.0.0.1:55433/postgres".equals(System.getenv("EODIISSEO_AUDIT_JDBC_URL"))||!"true".equals(System.getenv("EODIISSEO_AUDIT_DISPOSABLE")))throw new IllegalStateException("Approved disposable only");
   f.admin=new JdbcTemplate(bootstrapSource());String suffix=UUID.randomUUID().toString().replace("-","");f.database="collection4c_"+suffix;String prefix="c4c_"+suffix;worker=prefix+"_w";gateway=prefix+"_g";operator=prefix+"_o";definer=prefix+"_d";legacy=prefix+"_l";
   f.admin.execute("create database "+f.database);ds=databaseSource(f.database);f.sql=new JdbcTemplate(ds);
-  var previous=Arrays.copyOf(locations(),7);Flyway.configure().dataSource(ds).locations(previous).load().migrate();
+  var previous=Arrays.copyOf(locations(),7);Flyway.configure().dataSource(ds).locations(previous).target("2026111006").load().migrate();
   f.upgradeSource=f.sql.queryForObject("select source_id from data_source where endpoint_key='KMA_EARTHQUAKE'",UUID.class);UUID preserved=UUID.randomUUID();f.sql.update("insert into collection_run(run_id,source_id,mode,started_at,status,trigger_type) values(?,?,'LIVE',now(),'RUNNING','MANUAL')",preserved,f.upgradeSource);
   Flyway.configure().dataSource(ds).locations(locations()).load().migrate();Flyway.configure().dataSource(ds).locations(locations()).load().validate();assertEquals("RUNNING",f.sql.queryForObject("select status from collection_run where run_id=?",String.class,preserved));
   f.sql.execute("create table projection_tx_probe(id uuid primary key)");f.app=context(ds);f.manager=f.app.getBean("transactionManager",JpaTransactionManager.class);

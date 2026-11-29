@@ -14,6 +14,9 @@ import java.util.*;
 
 @Service @Profile("!test")
 public class CollectionService {
+    private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(CollectionService.class);
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private WarningDetailCollector warningDetails;
     private final CollectionRepository repository;private final CollectionClient client;private final CollectionRecordWriter writer;
     private final TransactionTemplate tx;private final Clock clock;private final boolean enabled;
     @Value("${COLLECTION_FAILURE_RETRY_SECONDS:60}") private long failureRetrySeconds=60;
@@ -58,12 +61,33 @@ public class CollectionService {
         UUID run=(UUID)job.get("run_id"),source=(UUID)job.get("source_id");String endpoint=(String)job.get("endpoint_key");
         int received=0;
         try{
-            var records=client.fetch(endpoint,()->tx.executeWithoutResult(status->{if(!repository.heartbeat(run,clock.instant()))throw new IllegalStateException("Lease lost");}));
+            var zone=ZoneId.of("Asia/Seoul");
+            LocalDate day=LocalDate.ofInstant(clock.instant(),zone);
+            Runnable heartbeat=()->tx.executeWithoutResult(status->{if(!repository.heartbeat(run,clock.instant()))throw new IllegalStateException("Lease lost");});
+            var records=client.fetch(endpoint,heartbeat);
+            boolean completeNoticeWindow=client instanceof com.disasterinfo.eodiisseo.collection.client.PublicCollectionClient
+                    && Set.of("KMA_EARTHQUAKE","KMA_WARNING").contains(endpoint)
+                    && day.equals(LocalDate.ofInstant(clock.instant(),zone));
             received=records.size();
+            var details=fetchWarningDetails(endpoint,source,records,heartbeat);
+            Instant detailObserved=clock.instant();
             tx.executeWithoutResult(status->{
                 repository.gate();if(!repository.heartbeat(run,clock.instant()))throw new IllegalStateException("Lease lost");
                 int saved=writer.save(source,endpoint,records,clock.instant());repository.finish(run,true,records.size(),saved,clock.instant());repository.finishBatches(clock.instant());
+                if(completeNoticeWindow)
+                    repository.database().update("insert into collection_notice_window values(?,?,?)",run,
+                            java.sql.Date.valueOf(day.minusDays(1)),java.sql.Date.valueOf(day));
             });
+            if(!details.isEmpty()){
+                try{
+                    tx.executeWithoutResult(status->{
+                        repository.gate();
+                        warningDetails.save(source,details,detailObserved);
+                    });
+                }catch(RuntimeException unavailable){
+                    LOG.warn("Warning detail persistence failed run={} type={}",run,unavailable.getClass().getSimpleName());
+                }
+            }
         }catch(RuntimeException failure){
             int count=received;
             tx.executeWithoutResult(status->{repository.gate();
@@ -78,6 +102,15 @@ public class CollectionService {
             });
         }
     }
+    private List<WarningDetailCollector.Detail> fetchWarningDetails(String endpoint,UUID source,
+            List<com.disasterinfo.eodiisseo.collection.domain.CollectedRecord> records,Runnable heartbeat){
+        if(!"KMA_WARNING".equals(endpoint)||warningDetails==null)return List.of();
+        try{return warningDetails.fetch(source,records,heartbeat,clock.instant());}
+        catch(RuntimeException unavailable){
+            LOG.warn("Warning detail preparation failed type={}",unavailable.getClass().getSimpleName());
+            return List.of();
+        }
+    }
     public void enqueueDue(){
         if(!enabled)return;
         for(var source:repository.sources(null,false)){
@@ -87,7 +120,13 @@ public class CollectionService {
             long delay=((Number)interval).longValue()*60;
             if(latest!=null){
                 if("RUNNING".equals(latest.get("status")))continue;
-                if("FAILED".equals(latest.get("status")))delay="COLLECTION_PROVIDER_RATE_LIMITED".equals(latest.get("error_code"))?Math.max(60,rateLimitRetrySeconds):Math.max(1,failureRetrySeconds);
+                if("FAILED".equals(latest.get("status"))){
+                    if("COLLECTION_DAILY_QUOTA_EXHAUSTED".equals(latest.get("error_code"))){
+                        var zone=ZoneId.of("Asia/Seoul");
+                        if(LocalDate.ofInstant(com.disasterinfo.eodiisseo.auth.repository.OwnedDatabase.instant(latest.get("retry_at")),zone)
+                                .equals(LocalDate.ofInstant(clock.instant(),zone)))continue;
+                    }else delay="COLLECTION_PROVIDER_RATE_LIMITED".equals(latest.get("error_code"))?Math.max(60,rateLimitRetrySeconds):Math.max(1,failureRetrySeconds);
+                }
                 if(com.disasterinfo.eodiisseo.auth.repository.OwnedDatabase.instant(latest.get("retry_at")).isAfter(clock.instant().minusSeconds(delay)))continue;
             }
             try{request(null,endpoint,"LIVE",false);}catch(ApiProblem expected){if(expected.status()!=409)throw expected;}

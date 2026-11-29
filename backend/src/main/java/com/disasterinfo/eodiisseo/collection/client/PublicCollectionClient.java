@@ -17,10 +17,16 @@ import tools.jackson.databind.*;
 public class PublicCollectionClient implements CollectionClient {
     private record Endpoint(String url,String key,boolean safety) {}
     private final Map<String,Endpoint> endpoints;private final RestClient http;private final ObjectMapper json;private final Clock clock;
+    private final CollectionCallBudget budget;
+    private final Environment env;
     @org.springframework.beans.factory.annotation.Autowired
-    public PublicCollectionClient(Environment env,ObjectMapper json,Clock clock){this(env,json,clock,defaultHttp());}
+    public PublicCollectionClient(Environment env,ObjectMapper json,Clock clock,CollectionCallBudget budget){this(env,json,clock,defaultHttp(),budget);}
+    public PublicCollectionClient(Environment env,ObjectMapper json,Clock clock){this(env,json,clock,defaultHttp(),null);}
     PublicCollectionClient(Environment env,ObjectMapper json,Clock clock,RestClient http){
-        this.json=json;this.clock=clock;
+        this(env,json,clock,http,null);
+    }
+    private PublicCollectionClient(Environment env,ObjectMapper json,Clock clock,RestClient http,CollectionCallBudget budget){
+        this.json=json;this.clock=clock;this.env=env;this.budget=budget;
         String kma=first(env,"KMA_PUBLIC_SERVICE_KEY","KMA_SERVICE_KEY","DATA_GO_KR_SERVICE_KEY");
         endpoints=Map.of(
             "KMA_EARTHQUAKE",new Endpoint("https://apis.data.go.kr/1360000/EqkInfoService/getEqkMsg",kma,false),
@@ -31,19 +37,40 @@ public class PublicCollectionClient implements CollectionClient {
     }
     private static RestClient defaultHttp(){var factory=new SimpleClientHttpRequestFactory();factory.setConnectTimeout(Duration.ofSeconds(3));factory.setReadTimeout(Duration.ofSeconds(10));return RestClient.builder().requestFactory(factory).build();}
     private static String first(Environment env,String... keys){for(var k:keys){String v=env.getProperty(k,"");if(!v.isBlank())return v;}return "";}
-    public Set<String> configuredSources(){var result=new HashSet<String>();endpoints.forEach((k,v)->{if(!v.key().isBlank())result.add(k);});return Set.copyOf(result);}
+    public Set<String> configuredSources(){var result=new HashSet<String>();endpoints.forEach((k,v)->{if(!v.key().isBlank()&&env.getProperty("COLLECTION_"+k+"_ENABLED",Boolean.class,true))result.add(k);});return Set.copyOf(result);}
     public List<CollectedRecord> fetch(String source,Runnable heartbeat){
         var endpoint=endpoints.get(source);
-        if(endpoint==null||endpoint.key().isBlank())throw new ApiProblem(503,"COLLECTION_SOURCE_NOT_CONFIGURED","제공처 설정이 필요합니다.");
+        if(!configuredSources().contains(source))throw new ApiProblem(503,"COLLECTION_SOURCE_NOT_CONFIGURED","제공처 설정이 필요합니다.");
+        LocalDate day=LocalDate.now(clock.withZone(ZoneId.of("Asia/Seoul")));
+        return fetchPages(source,endpoint,day.minusDays(1),day,"",heartbeat);
+    }
+    public boolean warningDetailsEnabled(){
+        return env.getProperty("COLLECTION_KMA_WARNING_DETAILS_ENABLED",Boolean.class,false);
+    }
+    public Duration warningDetailRefresh(){
+        long minutes=env.getProperty("COLLECTION_KMA_WARNING_DETAIL_REFRESH_MINUTES",Long.class,360L);
+        if(minutes<60||minutes>1440)throw new IllegalArgumentException("Invalid KMA warning detail refresh interval");
+        return Duration.ofMinutes(minutes);
+    }
+    public List<CollectedRecord> warningDetails(String operation,LocalDate from,LocalDate to,String station,Runnable heartbeat){
+        if(!Set.of("getWthrWrnMsg","getPwnCd").contains(operation) || !station.matches("[0-9]{1,5}"))
+            throw new IllegalArgumentException("Unknown warning detail request");
+        var list=endpoints.get("KMA_WARNING");
+        var endpoint=new Endpoint(list.url().replace("getWthrWrnList",operation),list.key(),false);
+        return fetchPages(operation,endpoint,from,to,"&stnId="+station,heartbeat);
+    }
+    private List<CollectedRecord> fetchPages(String source,Endpoint endpoint,LocalDate from,LocalDate to,String extra,Runnable heartbeat){
         var records=new LinkedHashMap<String,CollectedRecord>();int received=0;Integer expected=null;
-        String today=LocalDate.now(clock.withZone(ZoneId.of("Asia/Seoul"))).format(DateTimeFormatter.BASIC_ISO_DATE);
-        String start=LocalDate.now(clock.withZone(ZoneId.of("Asia/Seoul"))).minusDays(1).format(DateTimeFormatter.BASIC_ISO_DATE);
+        String today=to.format(DateTimeFormatter.BASIC_ISO_DATE);
+        String start=from.format(DateTimeFormatter.BASIC_ISO_DATE);
         for(int page=1;page<=1000;page++){
             heartbeat.run();final int currentPage=page;String raw;
+            if(budget!=null)budget.reserve(quotaScope(source,endpoint),source);
             try{
                 raw=http.get().uri(endpoint.url() + (endpoint.safety()?"?serviceKey={key}&returnType=json":"?serviceKey={key}&dataType=JSON")
                     +"&pageNo="+currentPage+"&numOfRows=100"
-                    +(source.equals("SAFETYDATA_DISASTER_MESSAGE")?"&crtDt="+start:!endpoint.safety()?"&fromTmFc="+start+"&toTmFc="+today:""),endpoint.key()).retrieve().body(String.class);
+                    +(source.equals("SAFETYDATA_DISASTER_MESSAGE")?"&crtDt="+start:!endpoint.safety()?"&fromTmFc="+start+"&toTmFc="+today:"")
+                    +extra,endpoint.key()).retrieve().body(String.class);
             }catch(org.springframework.web.client.RestClientResponseException e){
                 if(e.getStatusCode().value()==429)throw rateLimited();
                 throw new ApiProblem(502,"COLLECTION_PROVIDER_FAILED","외부 API 조회에 실패했습니다.");
@@ -64,15 +91,28 @@ public class PublicCollectionClient implements CollectionClient {
             var items=endpoint.safety()?envelope.path("body"):body.path("items").path("item");
             if(count==0){if(page!=1)throw invalid();return List.of();}
             if(!items.isArray()||items.isEmpty())throw invalid();
+            // The code feed can contain multiple rows for the same station/sequence/area/action.
+            // Preserve all rows and verify page metadata. Its row ordinal is never an announcement ID.
+            boolean warningCodes=source.equals("getPwnCd");
+            if(warningCodes && (body.path("pageNo").asInt(-1)!=page || body.path("numOfRows").asInt(-1)!=100
+                    || items.size()!=Math.min(100,count-received)))throw invalid();
+            int ordinal=0;
             for(var item:items){
                 if(!item.isObject())throw invalid();
                 @SuppressWarnings("unchecked") Map<String,Object> payload=json.convertValue(item,Map.class);
-                String key=recordKey(source,payload);var record=new CollectedRecord(key,payload);
+                String key=warningCodes?page+":"+(ordinal++):recordKey(source,payload);
+                var record=new CollectedRecord(key,payload);
                 var old=records.putIfAbsent(key,record);if(old!=null)throw new ApiProblem(502,"COLLECTION_DUPLICATE_RECORD","제공처 페이지에 같은 원본 키가 중복되었습니다.");
             }
             received+=items.size();if(received>=count){if(received!=count)throw invalid();return List.copyOf(records.values());}
         }
         throw new ApiProblem(502,"COLLECTION_INCOMPLETE","전체 페이지를 받지 못했습니다.");
+    }
+    private String quotaScope(String source,Endpoint endpoint){
+        if(!endpoint.safety())return "KMA";
+        return env.getProperty("COLLECTION_SAFETYDATA_SHARED_QUOTA",Boolean.class,false)
+                || endpoints.get("SAFETYDATA_DISASTER_MESSAGE").key().equals(endpoints.get("SAFETYDATA_EARTHQUAKE_SHELTER").key())
+                ? "SAFETYDATA" : source;
     }
     private String recordKey(String source,Map<String,Object> row){
         if(source.equals("SAFETYDATA_DISASTER_MESSAGE"))return required(row,"SN");
@@ -81,6 +121,7 @@ public class PublicCollectionClient implements CollectionClient {
         String time=required(row,"tmFc");if(time.length()<6)throw invalid();
         String key=time.substring(0,6)+":"+required(row,"stnId")+":"+required(row,"tmSeq");
         if(source.equals("KMA_EARTHQUAKE"))key+=":"+required(row,"fcTp");
+        if(source.equals("getWthrWrnMsg"))key+=":"+time;
         return key;
     }
     private String required(Map<String,Object> row,String key){var v=row.get(key);if(v==null||v.toString().isBlank())throw invalid();return v.toString();}
