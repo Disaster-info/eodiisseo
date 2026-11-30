@@ -15,6 +15,10 @@ import tools.jackson.databind.*;
 /** Only documented, paginated JSON contracts. No provider URLs or bodies enter failure logs. */
 @Component @Profile("!test")
 public class PublicCollectionClient implements CollectionClient {
+    static final String FOREST = "FOREST_WILDFIRE_RISK";
+    private static final String FOREST_BASE = "https://apis.data.go.kr/1400377/forestPointV2";
+    private static final java.time.format.DateTimeFormatter FOREST_DATE =
+            java.time.format.DateTimeFormatter.ofPattern("uuuu-MM-dd HH").withResolverStyle(java.time.format.ResolverStyle.STRICT);
     private record Endpoint(String url,String key,boolean safety) {}
     private final Map<String,Endpoint> endpoints;private final RestClient http;private final ObjectMapper json;private final Clock clock;
     private final CollectionCallBudget budget;
@@ -28,21 +32,54 @@ public class PublicCollectionClient implements CollectionClient {
     private PublicCollectionClient(Environment env,ObjectMapper json,Clock clock,RestClient http,CollectionCallBudget budget){
         this.json=json;this.clock=clock;this.env=env;this.budget=budget;
         String kma=first(env,"KMA_PUBLIC_SERVICE_KEY","KMA_SERVICE_KEY","DATA_GO_KR_SERVICE_KEY");
+        String forestUrl=env.getProperty("FOREST_BASE_URL",FOREST_BASE);
         endpoints=Map.of(
             "KMA_EARTHQUAKE",new Endpoint("https://apis.data.go.kr/1360000/EqkInfoService/getEqkMsg",kma,false),
             "KMA_WARNING",new Endpoint("https://apis.data.go.kr/1360000/WthrWrnInfoService/getWthrWrnList",kma,false),
             "SAFETYDATA_DISASTER_MESSAGE",new Endpoint("https://www.safetydata.go.kr/V2/api/DSSP-IF-00247",first(env,"SAFETYDATA_DISASTER_MESSAGE_KEY","SAFETY_DISASTER_MESSAGE_KEY"),true),
-            "SAFETYDATA_EARTHQUAKE_SHELTER",new Endpoint("https://www.safetydata.go.kr/V2/api/DSSP-IF-10943",first(env,"SAFETYDATA_EARTHQUAKE_SHELTER_KEY","SAFETY_SERVICE_KEY"),true));
+            "SAFETYDATA_EARTHQUAKE_SHELTER",new Endpoint("https://www.safetydata.go.kr/V2/api/DSSP-IF-10943",first(env,"SAFETYDATA_EARTHQUAKE_SHELTER_KEY","SAFETY_SERVICE_KEY"),true),
+            FOREST,new Endpoint(FOREST_BASE+"/forestPointListSigunguSearchV2",
+                    FOREST_BASE.equals(forestUrl) || (FOREST_BASE+"/").equals(forestUrl) ? forestKey(env) : "",false));
         this.http=http;
     }
     private static RestClient defaultHttp(){var factory=new SimpleClientHttpRequestFactory();factory.setConnectTimeout(Duration.ofSeconds(3));factory.setReadTimeout(Duration.ofSeconds(10));return RestClient.builder().requestFactory(factory).build();}
     private static String first(Environment env,String... keys){for(var k:keys){String v=env.getProperty(k,"");if(!v.isBlank())return v;}return "";}
-    public Set<String> configuredSources(){var result=new HashSet<String>();endpoints.forEach((k,v)->{if(!v.key().isBlank()&&env.getProperty("COLLECTION_"+k+"_ENABLED",Boolean.class,true))result.add(k);});return Set.copyOf(result);}
+    private static String forestKey(Environment env) {
+        String key=first(env,"FOREST_SERVICE_KEY");
+        try { return key.contains("%") ? java.net.URLDecoder.decode(key,java.nio.charset.StandardCharsets.UTF_8) : key; }
+        catch (IllegalArgumentException malformed) { return ""; }
+    }
+    public Set<String> configuredSources(){
+        var result=new HashSet<String>();
+        endpoints.forEach((key,endpoint)->{
+            boolean defaultEnabled=!Set.of("SAFETYDATA_EARTHQUAKE_SHELTER",FOREST).contains(key);
+            if(!endpoint.key().isBlank() && env.getProperty("COLLECTION_"+key+"_ENABLED",Boolean.class,defaultEnabled)
+                    && (!FOREST.equals(key) || !forestRegions().isEmpty()
+                        && env.getProperty("COLLECTION_FOREST_WILDFIRE_RISK_DAILY_LIMIT",Integer.class,0)>0)) result.add(key);
+        });
+        return Set.copyOf(result);
+    }
+    private List<String> forestRegions() {
+        String configured=env.getProperty("COLLECTION_FOREST_REGION_CODES","").strip();
+        if (configured.isEmpty()) return List.of();
+        var regions=Arrays.stream(configured.split(",",-1)).map(String::strip).distinct().toList();
+        return regions.size() <= 30 && regions.stream().allMatch(code->code.matches("[0-9]{5}")) ? regions : List.of();
+    }
     public List<CollectedRecord> fetch(String source,Runnable heartbeat){
         var endpoint=endpoints.get(source);
         if(!configuredSources().contains(source))throw new ApiProblem(503,"COLLECTION_SOURCE_NOT_CONFIGURED","제공처 설정이 필요합니다.");
         LocalDate day=LocalDate.now(clock.withZone(ZoneId.of("Asia/Seoul")));
-        return fetchPages(source,endpoint,day.minusDays(1),day,"",heartbeat);
+        if (FOREST.equals(source)) {
+            var result=new ArrayList<CollectedRecord>();
+            for (String region:forestRegions()) {
+                var rows=fetchPages(source,endpoint,day,day,"&localAreas="+region+"&excludeForecast=0",false,heartbeat);
+                if (rows.stream().anyMatch(row->!region.equals(Objects.toString(row.payload().get("sigucode"),""))))
+                    throw invalid();
+                result.addAll(rows);
+            }
+            return List.copyOf(result);
+        }
+        return fetchPages(source,endpoint,day.minusDays(1),day,"",false,heartbeat);
     }
     public boolean warningDetailsEnabled(){
         return env.getProperty("COLLECTION_KMA_WARNING_DETAILS_ENABLED",Boolean.class,false);
@@ -53,23 +90,30 @@ public class PublicCollectionClient implements CollectionClient {
         return Duration.ofMinutes(minutes);
     }
     public List<CollectedRecord> warningDetails(String operation,LocalDate from,LocalDate to,String station,Runnable heartbeat){
+        return warningDetails(operation, from, to, station, false, heartbeat);
+    }
+    public List<CollectedRecord> warningDetails(String operation,LocalDate from,LocalDate to,String station,boolean priority,Runnable heartbeat){
         if(!Set.of("getWthrWrnMsg","getPwnCd").contains(operation) || !station.matches("[0-9]{1,5}"))
             throw new IllegalArgumentException("Unknown warning detail request");
         var list=endpoints.get("KMA_WARNING");
         var endpoint=new Endpoint(list.url().replace("getWthrWrnList",operation),list.key(),false);
-        return fetchPages(operation,endpoint,from,to,"&stnId="+station,heartbeat);
+        return fetchPages(operation,endpoint,from,to,"&stnId="+station,priority,heartbeat);
     }
-    private List<CollectedRecord> fetchPages(String source,Endpoint endpoint,LocalDate from,LocalDate to,String extra,Runnable heartbeat){
+    private List<CollectedRecord> fetchPages(String source,Endpoint endpoint,LocalDate from,LocalDate to,String extra,boolean priority,Runnable heartbeat){
         var records=new LinkedHashMap<String,CollectedRecord>();int received=0;Integer expected=null;
         String today=to.format(DateTimeFormatter.BASIC_ISO_DATE);
         String start=from.format(DateTimeFormatter.BASIC_ISO_DATE);
         for(int page=1;page<=1000;page++){
             heartbeat.run();final int currentPage=page;String raw;
-            if(budget!=null)budget.reserve(quotaScope(source,endpoint),source);
+            if(budget!=null) {
+                if(priority) budget.reservePriorityDetail(quotaScope(source,endpoint),source);
+                else budget.reserve(quotaScope(source,endpoint),source);
+            }
             try{
-                raw=http.get().uri(endpoint.url() + (endpoint.safety()?"?serviceKey={key}&returnType=json":"?serviceKey={key}&dataType=JSON")
+                raw=http.get().uri(endpoint.url() + (FOREST.equals(source)?"?ServiceKey={key}&_type=json":
+                        endpoint.safety()?"?serviceKey={key}&returnType=json":"?serviceKey={key}&dataType=JSON")
                     +"&pageNo="+currentPage+"&numOfRows=100"
-                    +(source.equals("SAFETYDATA_DISASTER_MESSAGE")?"&crtDt="+start:!endpoint.safety()?"&fromTmFc="+start+"&toTmFc="+today:"")
+                    +(source.equals("SAFETYDATA_DISASTER_MESSAGE")?"&crtDt="+start:!endpoint.safety()&&!FOREST.equals(source)?"&fromTmFc="+start+"&toTmFc="+today:"")
                     +extra,endpoint.key()).retrieve().body(String.class);
             }catch(org.springframework.web.client.RestClientResponseException e){
                 if(e.getStatusCode().value()==429)throw rateLimited();
@@ -94,7 +138,7 @@ public class PublicCollectionClient implements CollectionClient {
             // The code feed can contain multiple rows for the same station/sequence/area/action.
             // Preserve all rows and verify page metadata. Its row ordinal is never an announcement ID.
             boolean warningCodes=source.equals("getPwnCd");
-            if(warningCodes && (body.path("pageNo").asInt(-1)!=page || body.path("numOfRows").asInt(-1)!=100
+            if((warningCodes || FOREST.equals(source)) && (body.path("pageNo").asInt(-1)!=page || body.path("numOfRows").asInt(-1)!=100
                     || items.size()!=Math.min(100,count-received)))throw invalid();
             int ordinal=0;
             for(var item:items){
@@ -109,12 +153,19 @@ public class PublicCollectionClient implements CollectionClient {
         throw new ApiProblem(502,"COLLECTION_INCOMPLETE","전체 페이지를 받지 못했습니다.");
     }
     private String quotaScope(String source,Endpoint endpoint){
+        if(FOREST.equals(source))return FOREST;
         if(!endpoint.safety())return "KMA";
         return env.getProperty("COLLECTION_SAFETYDATA_SHARED_QUOTA",Boolean.class,false)
                 || endpoints.get("SAFETYDATA_DISASTER_MESSAGE").key().equals(endpoints.get("SAFETYDATA_EARTHQUAKE_SHELTER").key())
                 ? "SAFETYDATA" : source;
     }
     private String recordKey(String source,Map<String,Object> row){
+        if(FOREST.equals(source)) {
+            String region=required(row,"sigucode"), date=required(row,"analdate");
+            if (!region.matches("[0-9]{5}") || !date.matches("[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}")) throw invalid();
+            try { LocalDateTime.parse(date, FOREST_DATE); } catch(DateTimeException e) { throw invalid(); }
+            return region+":"+date;
+        }
         if(source.equals("SAFETYDATA_DISASTER_MESSAGE"))return required(row,"SN");
         if(source.equals("SAFETYDATA_EARTHQUAKE_SHELTER"))return required(row,"ARCD")+":"+required(row,"ACMDFCLTY_SN");
         // tmSeq resets monthly; retain year-month, issuing station and announcement identity.

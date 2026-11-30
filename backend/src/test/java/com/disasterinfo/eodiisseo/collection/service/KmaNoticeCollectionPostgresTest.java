@@ -58,6 +58,118 @@ class KmaNoticeCollectionPostgresTest {
         if(database!=null&&database.matches("notice_test_[a-f0-9]{32}"))admin.execute("drop database "+database+" with (force)");
     }
 
+    @Test void messageReadModelPreservesRawAndStagesOnlyFirstFreshAnnouncements() throws Exception {
+        String endpoint = "SAFETYDATA_DISASTER_MESSAGE";
+        UUID source = (UUID) db.one("select source_id from data_source where endpoint_key=?", endpoint).get("source_id");
+        Instant first = Instant.parse("2026-11-29T10:00:00Z");
+        Instant next = first.plusSeconds(600);
+        var clock = Clock.fixed(next, ZoneOffset.UTC);
+        var writer = new CollectionRecordWriter(db, json, mock(VerifiedIncidentService.class));
+        var intake = new AnnouncementAlertIntake(db);
+        UUID baseline = UUID.randomUUID(), current = UUID.randomUUID();
+        db.update("insert into collection_run(run_id,source_id,mode,started_at,status,trigger_type) values(?,?,'LIVE',?,'RUNNING','SCHEDULED')",baseline,source,first);
+        var original = new CollectedRecord("9001", Map.of("SN","9001","CRT_DT","2026/11/29 18:59:00",
+                "DST_SE_NM","산불","RCPTN_RGN_ID","11110, 11140","MSG_CN","첫 문장\n  원문  "));
+        writer.save(source,endpoint,List.of(original),first);
+        intake.stage(source,endpoint,baseline,first);
+        assertEquals(0, db.count("select count(*) from collection_announcement_alert_candidate"));
+        db.update("update collection_run set status='SUCCESS',finished_at=? where run_id=?",first,baseline);
+        db.update("insert into collection_run(run_id,source_id,mode,started_at,status,trigger_type) values(?,?,'LIVE',?,'RUNNING','SCHEDULED')",current,source,next);
+        var change = new LinkedHashMap<>(original.payload());
+        change.put("MSG_CN", "수정 후\n  공백  ");
+        var fresh = new CollectedRecord("9002", Map.of("SN","9002","CRT_DT","2026-11-29 19:05:00",
+                "DST_SE_NM","산불","RCPTN_RGN_ID","11140","MSG_CN","신규"));
+        var old = new CollectedRecord("9003", Map.of("SN","9003","CRT_DT","2026-11-29 18:55:00",
+                "DST_SE_NM","산불","RCPTN_RGN_ID","11140","MSG_CN","과거"));
+        writer.save(source,endpoint,List.of(new CollectedRecord(original.key(),change),fresh,old),next);
+        intake.stage(source,endpoint,current,next);
+        intake.stage(source,endpoint,current,next);
+        assertEquals(1, db.count("select count(*) from collection_announcement_alert_candidate"));
+        assertEquals(0, db.count("select count(*) from disaster"));
+        var reader = new DisasterMessageReader(db,json,clock);
+        var controller = new com.disasterinfo.eodiisseo.collection.controller.DisasterMessageController(reader);
+        var http = MockMvcBuilders.standaloneSetup(controller).build();
+        var result = http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get("/api/v1/disasters/disaster-messages").param("disasterType","산불").param("recipientRegionId","11140")
+                .param("fromDay","2026-11-29").param("size","1")).andReturn().getResponse();
+        assertEquals(200,result.getStatus());
+        var page = json.readTree(result.getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+        assertTrue(page.path("hasNext").asBoolean());
+        assertEquals("9002", page.path("messages").get(0).path("announcementKey").asText());
+        UUID id=(UUID) db.one("select record_id from collection_raw_record where source_record_key='9001'").get("record_id");
+        var detail = http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get("/api/v1/disasters/disaster-messages/{id}",id)).andReturn().getResponse();
+        var decoded = json.readTree(detail.getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals(2,decoded.path("revision").asInt());
+        assertEquals(change.get("MSG_CN"), decoded.path("officialPayload").path("MSG_CN").asText());
+        assertEquals(2,db.count("select count(*) from collection_raw_revision where record_id=?",id));
+        assertEquals("NOT_STARTED", ((Map<?,?>) new com.disasterinfo.eodiisseo.dashboard.OfficialDashboardFeeds(
+                new OfficialNoticeController(db,json,clock),reader,new WildfireRiskReader(db,json,clock))
+                .read().get("earthquakes")).get("dataStatus"));
+    }
+
+    @Test @EnabledIfEnvironmentVariable(named="EODIISSEO_FOREST_RISK_LIVE_TEST", matches="true")
+    void actualForestCountyDataIsPersistedAsForecastWithBudget() {
+        var env=new MockEnvironment()
+                .withProperty("FOREST_SERVICE_KEY",System.getenv("FOREST_SERVICE_KEY"))
+                .withProperty("COLLECTION_FOREST_WILDFIRE_RISK_ENABLED","true")
+                .withProperty("COLLECTION_FOREST_REGION_CODES","11110")
+                .withProperty("COLLECTION_FOREST_WILDFIRE_RISK_DAILY_LIMIT","2");
+        var clock=Clock.systemUTC();
+        var client=new PublicCollectionClient(env,json,clock,new CollectionCallBudget(db,clock,env));
+        String source="FOREST_WILDFIRE_RISK";
+        var sourceId=(UUID)db.one("select source_id from data_source where endpoint_key=?",source).get("source_id");
+        db.update("update data_source set active=true where source_id=?",sourceId);
+        var writer=new CollectionRecordWriter(db,json,mock(VerifiedIncidentService.class));
+        var collector=new CollectionService(new CollectionRepository(db),client,writer,manager,clock,true);
+        var run=collector.request(null,source,"LIVE",false);
+        collector.workOne();
+        var result=db.one("select status,error_code,records_saved from collection_run where run_id=?",run.refreshRequestId());
+        assertEquals("SUCCESS",result.get("status"),result.toString());
+        assertTrue(((Number)result.get("records_saved")).intValue()>0);
+        var risk=new WildfireRiskReader(db,json,clock).latest("11110");
+        assertEquals("WILDFIRE_RISK_FORECAST",risk.get("classification"));
+        assertEquals(1,((List<?>)risk.get("forecasts")).size());
+        assertEquals(0,db.count("select count(*) from disaster"));
+        System.out.println("FOREST_AUDIT saved="+result.get("records_saved")+" budget="
+                +db.one("select calls from collection_public_call_usage where quota_scope=?",source).get("calls"));
+    }
+
+    @Test @EnabledIfEnvironmentVariable(named="EODIISSEO_DISASTER_MESSAGE_LIVE_TEST", matches="true")
+    void actualMessageSnapshotUsesTheExistingWorkerAndReadModel() {
+        String source="SAFETYDATA_DISASTER_MESSAGE";
+        var env=new MockEnvironment()
+                .withProperty("SAFETYDATA_DISASTER_MESSAGE_KEY",System.getenv("SAFETYDATA_DISASTER_MESSAGE_KEY"))
+                .withProperty("COLLECTION_SAFETYDATA_DISASTER_MESSAGE_DAILY_LIMIT","2");
+        var clock=Clock.systemUTC();
+        var client=new PublicCollectionClient(env,json,clock,new CollectionCallBudget(db,clock,env));
+        var writer=new CollectionRecordWriter(db,json,mock(VerifiedIncidentService.class));
+        var collector=new CollectionService(new CollectionRepository(db),client,writer,manager,clock,true);
+        var run=collector.request(null,source,"LIVE",false);
+        collector.workOne();
+        var result=db.one("select status,error_code,records_saved from collection_run where run_id=?",run.refreshRequestId());
+        assertEquals("SUCCESS",result.get("status"),result.toString());
+        var reader=new DisasterMessageReader(db,json,clock);
+        var listing=reader.list(0,20,null,null,null,null);
+        var messages=(List<?>) listing.get("messages");
+        if(!messages.isEmpty() && messages.getFirst() instanceof Map<?,?> row)
+            assertEquals(row,reader.detail((UUID)row.get("messageId")));
+        assertEquals(0,db.count("select count(*) from disaster"));
+        System.out.println("MESSAGE_AUDIT saved="+result.get("records_saved")+" listed="+messages.size());
+    }
+
+    @Test void latePriorityCapacityKeepsTheBasicReserveAndStaleRefreshUsesTheOldCap() {
+        var env=new MockEnvironment().withProperty("COLLECTION_KMA_DAILY_LIMIT","1000")
+                .withProperty("COLLECTION_KMA_BASIC_RESERVE","600")
+                .withProperty("COLLECTION_KMA_PRIORITY_DETAIL_BUDGET_ENABLED","true");
+        var clock=Clock.fixed(Instant.parse("2026-11-29T13:00:00Z"),ZoneOffset.UTC);
+        db.update("insert into collection_public_call_usage values('KMA','2026-11-29',400,'{}')");
+        var budget = new CollectionCallBudget(db,clock,env);
+        assertThrows(ApiProblem.class, () -> budget.reserve("KMA","getPwnCd"));
+        budget.reservePriorityDetail("KMA","getPwnCd");
+        assertEquals(401, ((Number)db.one("select calls from collection_public_call_usage where quota_scope='KMA'").get("calls")).intValue());
+    }
+
     @Test void persistedBudgetAndExplicitEmptyCoverage(){
         var env=new MockEnvironment().withProperty("COLLECTION_KMA_DAILY_LIMIT","1");
         var clock=Clock.fixed(Instant.parse("2026-11-29T13:00:00Z"),ZoneOffset.UTC);
@@ -177,9 +289,9 @@ class KmaNoticeCollectionPostgresTest {
         worker.poll();
         String firstHash=(String)controller.summary(notice).get("detailContentHash");
         assertTrue(controller.summary(notice).get("summary").toString().contains("첫 상세"));
-        when(provider.warningDetails(eq("getWthrWrnMsg"),any(),any(),eq("108"),any()))
+        when(provider.warningDetails(eq("getWthrWrnMsg"),any(),any(),eq("108"),anyBoolean(),any()))
                 .thenReturn(List.of(new CollectedRecord("detail",Map.of("stnId","108","tmFc","202611291600","tmSeq",1,"t4","변경 상세"))));
-        when(provider.warningDetails(eq("getPwnCd"),any(),any(),eq("108"),any())).thenReturn(List.of());
+        when(provider.warningDetails(eq("getPwnCd"),any(),any(),eq("108"),anyBoolean(),any())).thenReturn(List.of());
         collector.save(source,collector.fetch(source,List.of(base),()->{},clock.instant()),clock.instant());
         assertNotEquals(firstHash,controller.summary(notice).get("detailContentHash"));
         assertEquals("PENDING",controller.summary(notice).get("status"));

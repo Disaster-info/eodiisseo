@@ -58,18 +58,21 @@ class WarningDetailCollector {
             if(fetched==null||!fetched.isAfter(refreshBefore))candidates.add(new Candidate(new Window(id.station(),day),record,fetched));
         }
         var pending=new LinkedHashMap<Window,List<CollectedRecord>>();
+        var priorityWindows=new HashSet<Window>();
         candidates.sort(Comparator.comparing(Candidate::fetchedAt,Comparator.nullsFirst(Comparator.naturalOrder()))
                 .thenComparing(c->Identity.from(c.record()).time(),Comparator.reverseOrder()));
         for(var candidate:candidates){
             if(pending.size()>=2&&!pending.containsKey(candidate.window()))continue;
             pending.computeIfAbsent(candidate.window(),ignored->new ArrayList<>()).add(candidate.record());
+            if(candidate.fetchedAt()==null)priorityWindows.add(candidate.window());
         }
         var output=new ArrayList<Detail>();
         for(var entry:pending.entrySet()) {
             var window=entry.getKey();
             try {
-                var bulletins=client.warningDetails("getWthrWrnMsg",window.day(),window.day(),window.station(),heartbeat);
-                var codes=client.warningDetails("getPwnCd",window.day(),window.day(),window.station(),heartbeat);
+                boolean priority=priorityWindows.contains(window);
+                var bulletins=client.warningDetails("getWthrWrnMsg",window.day(),window.day(),window.station(),priority,heartbeat);
+                var codes=client.warningDetails("getPwnCd",window.day(),window.day(),window.station(),priority,heartbeat);
                 for(var notice:entry.getValue()) {
                     var id=Identity.from(notice);
                     var matching=bulletins.stream().filter(row->id.equals(Identity.from(row))).toList();

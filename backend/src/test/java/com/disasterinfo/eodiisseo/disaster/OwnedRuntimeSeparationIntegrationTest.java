@@ -97,6 +97,20 @@ class OwnedRuntimeSeparationIntegrationTest {
     private MemberPrincipal actor() {
         return principal(app.getBean(AuthService.class).login("GOOGLE","fixture-"+UUID.randomUUID()).body());
     }
+
+    @Test @Order(1) void dashboardOfficialFeedsKeepEmptySectionsUsable() throws Exception {
+        assertThat(http(null, "GET", "/api/v1/disasters/disaster-messages", null).statusCode()).isEqualTo(401);
+        assertThat(http(null, "GET", "/api/v1/disasters/wildfire-risk", null).statusCode()).isEqualTo(401);
+        var response = http(actor(), "GET", "/api/v1/dashboard", null);
+        assertThat(response.statusCode()).isEqualTo(200);
+        var model = app.getBean(tools.jackson.databind.ObjectMapper.class).readTree(response.body());
+        assertThat(model.path("majorDisasters").isArray()).isTrue();
+        var feeds = model.path("officialFeeds");
+        assertThat(feeds.path("earthquakes").path("dataStatus").asText()).isEqualTo("NOT_STARTED");
+        assertThat(feeds.path("weatherWarnings").path("dataStatus").asText()).isEqualTo("NOT_STARTED");
+        assertThat(feeds.path("wildfireMessages").path("messages").isArray()).isTrue();
+        assertThat(feeds.path("wildfireRisk").path("collectionStatus").asText()).isEqualTo("INACTIVE");
+    }
     private MemberPrincipal principal(Map<String,Object> response) {
         return app.getBean(TokenService.class).verify((String)response.get("accessToken"));
     }
@@ -204,9 +218,9 @@ class OwnedRuntimeSeparationIntegrationTest {
         });
         String tables=" from information_schema.tables where table_schema='public' and table_type='BASE TABLE' and table_name not in ('spatial_ref_sys','flyway_schema_history')";
         String ownership="('collection_contract','collection_target','collection_source_assignment','collection_target_lease','collection_run_resolution')";
-        assertThat(sql.queryForObject("select count(*)"+tables+" and table_name not in "+ownership,Long.class)).isEqualTo(63);
+        assertThat(sql.queryForObject("select count(*)"+tables+" and table_name not in "+ownership,Long.class)).isEqualTo(64);
         assertThat(sql.queryForObject("select count(*)"+tables+" and table_name in "+ownership,Long.class)).isEqualTo(5);
-        assertThat(sql.queryForObject("select count(*)"+tables,Long.class)).isEqualTo(68);
+        assertThat(sql.queryForObject("select count(*)"+tables,Long.class)).isEqualTo(69);
     }
 
     @Test @Order(2) void ownedReadsRevisionOutboxAndSummaryWorkWithoutBorrowingACollector() throws Exception {

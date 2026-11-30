@@ -11,8 +11,15 @@ public record DashboardResponse(
         BaseLocation baseLocation,
         Weather weather,
         WeatherStatus weatherStatus,
-        List<MajorDisaster> majorDisasters
+        List<MajorDisaster> majorDisasters,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        java.util.Map<String, Object> officialFeeds
 ) {
+    public DashboardResponse(BaseLocation baseLocation, Weather weather, WeatherStatus weatherStatus,
+                             List<MajorDisaster> majorDisasters) {
+        this(baseLocation, weather, weatherStatus, majorDisasters, null);
+    }
+
     public DashboardResponse {
         Objects.requireNonNull(weatherStatus, "weatherStatus");
         majorDisasters = List.copyOf(majorDisasters);

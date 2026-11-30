@@ -41,7 +41,10 @@ public final class OwnedHttpSecurityGuard implements SmartInitializingSingleton 
             new Route("POST", "/api/v1/ai/guidance"), new Route("GET", "/api/v1/notification-settings"),
             new Route("PATCH", "/api/v1/notification-settings"), new Route("PUT", DEVICE),
             new Route("DELETE", DEVICE), new Route("GET", "/api/v1/members/me/ai-consent"),
-            new Route("PATCH", "/api/v1/members/me/ai-consent"));
+            new Route("PATCH", "/api/v1/members/me/ai-consent"),
+            new Route("GET", "/api/v1/disasters/disaster-messages"),
+            new Route("GET", "/api/v1/disasters/disaster-messages/00000000-0000-0000-0000-000000000001"),
+            new Route("GET", "/api/v1/disasters/wildfire-risk"));
 
     private final ObjectProvider<FilterChainProxy> security;
     private final ListableBeanFactory beans;

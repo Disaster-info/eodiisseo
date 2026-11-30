@@ -5,6 +5,7 @@ import com.disasterinfo.eodiisseo.dashboard.DashboardDisasterQueryService;
 import com.disasterinfo.eodiisseo.dashboard.DashboardException;
 import com.disasterinfo.eodiisseo.dashboard.DashboardQuery;
 import com.disasterinfo.eodiisseo.dashboard.DashboardService;
+import com.disasterinfo.eodiisseo.dashboard.OfficialDashboardFeeds;
 import com.disasterinfo.eodiisseo.dashboard.dto.DashboardResponse;
 import com.disasterinfo.eodiisseo.dashboard.dto.DisasterDetailResponse;
 import com.disasterinfo.eodiisseo.dashboard.dto.DisasterListQuery;
@@ -24,6 +25,8 @@ import java.util.UUID;
 public class DashboardController {
     private final DashboardService dashboard;
     private final DashboardDisasterQueryService disasters;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private OfficialDashboardFeeds feeds;
 
     public DashboardController(DashboardService dashboard, DashboardDisasterQueryService disasters) {
         this.dashboard = dashboard;
@@ -36,8 +39,10 @@ public class DashboardController {
                                        @RequestParam(required = false) Double longitude,
                                        @RequestParam(required = false) String interestAreaId) {
         MemberPrincipal member = requirePrincipal(principal);
-        return dashboard.getDashboard(member.memberId(), member.sessionId(),
-                new DashboardQuery(latitude, longitude, interestAreaId));
+        var response = dashboard.getDashboard(member.memberId(), member.sessionId(), new DashboardQuery(latitude, longitude, interestAreaId));
+        if (feeds == null) return response;
+        return new DashboardResponse(response.baseLocation(), response.weather(), response.weatherStatus(),
+                response.majorDisasters(), feeds.read());
     }
 
     @GetMapping("/api/v1/disasters")

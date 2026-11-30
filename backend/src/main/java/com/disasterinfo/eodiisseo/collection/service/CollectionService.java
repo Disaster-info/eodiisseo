@@ -17,6 +17,8 @@ public class CollectionService {
     private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(CollectionService.class);
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private WarningDetailCollector warningDetails;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private AnnouncementAlertIntake alertIntake;
     private final CollectionRepository repository;private final CollectionClient client;private final CollectionRecordWriter writer;
     private final TransactionTemplate tx;private final Clock clock;private final boolean enabled;
     @Value("${COLLECTION_FAILURE_RETRY_SECONDS:60}") private long failureRetrySeconds=60;
@@ -31,9 +33,14 @@ public class CollectionService {
         return tx.execute(status->{
             repository.gate();repository.expire(clock.instant());repository.finishBatches(clock.instant());
             if(member!=null)repository.database().lockMember(member);
-            var sources=repository.sources(source,shelters);
-            if(sources.isEmpty())throw ApiProblem.bad("수집 제공처를 확인하세요.");
             var configured=client.configuredSources();
+            var sources=repository.sources(source,shelters);
+            if(source==null&&!shelters) {
+                var optional=Set.of("SAFETYDATA_EARTHQUAKE_SHELTER","FOREST_WILDFIRE_RISK");
+                sources=sources.stream().filter(row->!optional.contains(row.get("endpoint_key"))
+                        ||configured.contains(row.get("endpoint_key"))).toList();
+            }
+            if(sources.isEmpty())throw ApiProblem.bad("수집 제공처를 확인하세요.");
             for(var row:sources){
                 if(!configured.contains(row.get("endpoint_key")))throw new ApiProblem(503,"COLLECTION_SOURCE_NOT_CONFIGURED","제공처 키 또는 수집 구현을 확인하세요.");
                 if(repository.locked((UUID)row.get("source_id"),mode))throw ApiProblem.conflict("COLLECTION_ALREADY_RUNNING");
@@ -73,7 +80,10 @@ public class CollectionService {
             Instant detailObserved=clock.instant();
             tx.executeWithoutResult(status->{
                 repository.gate();if(!repository.heartbeat(run,clock.instant()))throw new IllegalStateException("Lease lost");
-                int saved=writer.save(source,endpoint,records,clock.instant());repository.finish(run,true,records.size(),saved,clock.instant());repository.finishBatches(clock.instant());
+                var savedAt=clock.instant();
+                int saved=writer.save(source,endpoint,records,savedAt);
+                if(alertIntake!=null)alertIntake.stage(source,endpoint,run,savedAt);
+                repository.finish(run,true,records.size(),saved,clock.instant());repository.finishBatches(clock.instant());
                 if(completeNoticeWindow)
                     repository.database().update("insert into collection_notice_window values(?,?,?)",run,
                             java.sql.Date.valueOf(day.minusDays(1)),java.sql.Date.valueOf(day));
