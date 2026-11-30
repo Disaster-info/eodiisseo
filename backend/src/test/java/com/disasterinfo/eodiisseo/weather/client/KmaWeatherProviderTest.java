@@ -27,7 +27,9 @@ class KmaWeatherProviderTest {
             var items=new ArrayList<Map<String,Object>>();
             for(var category:forecast?List.of("SKY"):List.of("T1H","PTY")) {
                 if(missingTemperature && category.equals("T1H")) continue;
-                var row=object("baseDate",params.get("base_date"),"baseTime",params.get("base_time"),"nx",60,"ny",127,"category",category);
+                // 실제 기상청 초단기예보는 HH30 으로 요청해도 baseTime 을 HH00 으로 돌려줌 (2026-11-30 확인)
+                String baseTime=forecast?params.get("base_time").substring(0,2)+"00":params.get("base_time");
+                var row=object("baseDate",params.get("base_date"),"baseTime",baseTime,"nx",60,"ny",127,"category",category);
                 if(forecast) {row.put("fcstDate","20261016");row.put("fcstTime","1200");row.put("fcstValue","3");}
                 else row.put("obsrValue",category.equals("T1H")?"22.4":"0");items.add(row);
             }

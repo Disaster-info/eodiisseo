@@ -40,7 +40,7 @@ class CollectionCoordinatorPostgresTest {
         admin=new JdbcTemplate(new DriverManagerDataSource(url,"eodiisseo_audit",""));
         database="collection2_"+UUID.randomUUID().toString().replace("-","");admin.execute("create database "+database);
         var ds=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:55433/"+database,"eodiisseo_audit","");
-        Flyway.configure().dataSource(ds).locations("classpath:db/migration","classpath:db/collection-executor").load().migrate();
+        Flyway.configure().outOfOrder(true).dataSource(ds).locations("classpath:db/migration","classpath:db/collection-executor").load().migrate();
         sql=new JdbcTemplate(ds);manager=new DataSourceTransactionManager(ds);tx=new TransactionTemplate(manager);tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         ownedStore=new JdbcCollectionOwnershipStore(sql,manager);ownership=new CollectionOwnership(ownedStore,new CollectionContractRegistry(),Duration.ofSeconds(30));
         journal=new JdbcCollectionExecutionStore(sql,manager);
@@ -221,7 +221,7 @@ class CollectionCoordinatorPostgresTest {
         String upgrade="collection2_"+UUID.randomUUID().toString().replace("-","");admin.execute("create database "+upgrade);
         try{
             var ds=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:55433/"+upgrade,"eodiisseo_audit","");
-            Flyway.configure().dataSource(ds).locations("classpath:db/migration").load().migrate();
+            Flyway.configure().outOfOrder(true).dataSource(ds).locations("classpath:db/migration").load().migrate();
             var db=new JdbcTemplate(ds);UUID oldSource=db.queryForObject("select source_id from data_source where endpoint_key='KMA_EARTHQUAKE'",UUID.class),run=UUID.randomUUID(),raw=UUID.randomUUID();
             db.update("insert into collection_run(run_id,source_id,mode,started_at,status,trigger_type) values(?,?,'LIVE',now(),'RUNNING','MANUAL')",run,oldSource);
             db.update("insert into collection_raw_record values(?,?,'SYNTHETIC',?::jsonb,?,now(),now())",raw,oldSource,"{\"synthetic\":true}","a".repeat(64));
@@ -230,7 +230,7 @@ class CollectionCoordinatorPostgresTest {
             var beforeRun=db.queryForObject("select to_jsonb(r)::text from collection_run r where run_id=?",String.class,run);
             var beforeRaw=db.queryForObject("select to_jsonb(r)::text from collection_raw_record r where record_id=?",String.class,raw);
             var beforeRevision=db.queryForObject("select to_jsonb(r)::text from collection_raw_revision r where record_id=?",String.class,raw);
-            var flyway=Flyway.configure().dataSource(ds).locations("classpath:db/migration","classpath:db/collection-executor").load();
+            var flyway=Flyway.configure().outOfOrder(true).dataSource(ds).locations("classpath:db/migration","classpath:db/collection-executor").load();
             assertEquals(1,flyway.migrate().migrationsExecuted);flyway.validate();assertEquals(0,flyway.migrate().migrationsExecuted);
             assertEquals(sources,db.queryForList("select to_jsonb(s)::text value from data_source s order by source_id"));
             assertEquals(beforeRun,db.queryForObject("select to_jsonb(r)::text from collection_run r where run_id=?",String.class,run));

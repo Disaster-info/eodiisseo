@@ -56,7 +56,7 @@ docker --version && docker compose version
 
 # 코드 받기 (비공개 저장소면 GitHub 토큰이나 Deploy key 필요)
 git clone <저장소 주소> eodiisseo
-cd eodiisseo/deploy
+cd eodiisseo/apps/mobile/deploy   # 이 문서의 deploy/ 는 모두 이 폴더
 
 # 설정값 작성
 cp .env.example .env
@@ -82,16 +82,39 @@ docker compose up -d --build
 
 ## 4. 백엔드 붙이기
 
-백엔드는 별도 저장소라 여기서는 **완성된 이미지를 받아 실행**만 합니다.
+백엔드는 같은 저장소의 `backend/Dockerfile` 로 이미지를 만듭니다. (미리 빌드해 레지스트리에 올린 이미지를 써도 됨)
 
-1. 백엔드 저장소에서 Docker 이미지를 만들어 레지스트리(GitHub Container Registry, Docker Hub, OpenStack 의 사설 레지스트리 등)에 올립니다.
-2. 서버의 `deploy/.env` 에서 두 줄의 `#` 을 지우고 이미지 이름을 넣습니다.
+1. 서버의 `deploy/.env` 에서 `COMPOSE_PROFILES=backend` 줄의 `#` 을 지우고, 둘 중 하나를 고릅니다.
+   - **서버에서 소스로 빌드**: `COMPOSE_FILE=compose.yaml:compose.backend-build.yaml` 줄의 `#` 을 지움 (`BACKEND_IMAGE` 는 비워 둠)
+   - **레지스트리 이미지 실행**: `BACKEND_IMAGE=ghcr.io/팀이름/eodiisseo-backend:1.0.0` 을 넣음. 이때는 `compose.backend-build.yaml` 을 쓰지 않으므로
+     `--build` 를 붙여도 웹만 다시 빌드되고 백엔드는 지정한 이미지 그대로 실행됨 (`docker compose pull backend` 로 새 이미지 받기)
+2. 백엔드 비밀값은 `deploy/backend.env` 파일에 `이름=값` 형식으로 작성합니다. (git 에 올라가지 않음) 항목은 저장소 루트 `.env.example` 참고. 최소:
    ```
-   COMPOSE_PROFILES=backend
-   BACKEND_IMAGE=ghcr.io/팀이름/eodiisseo-backend:1.0.0
+   DB_URL=jdbc:postgresql://<DB주소>:5432/<DB이름>
+   DB_USERNAME=...
+   DB_PASSWORD=...
+   JWT_SECRET=<32바이트 이상 임의 문자열: openssl rand -base64 48>
+   CORS_ALLOWED_ORIGIN_PATTERNS=https://<웹 주소>
+   SPRING_FLYWAY_LOCATIONS=classpath:db/migration,classpath:db/owned-runtime
+   # 앱 기능(재난·알림 설정·AI·그룹 위치 등) API 를 여는 스위치. 없으면 해당 API 가 꺼진 채로 뜸
+   AUTH_BRIDGES_ENABLED=true
+   EODIISSEO_OWNED_HTTP_ENABLED=true
+   EODIISSEO_OWNED_RUNTIME_ENABLED=true
+   EODIISSEO_NOTIFICATION_PERSISTENCE_ENABLED=true
+   EODIISSEO_NOTIFICATION_AUTH_ENABLED=true
+   EODIISSEO_NOTIFICATION_CRYPTO_ENABLED=true
+   EODIISSEO_NOTIFICATION_TOKEN_KEY_PATH=/run/secrets/notification-token.key
    ```
-3. 백엔드 비밀값(DB 비밀번호, OAuth Client Secret 등)은 `deploy/backend.env` 파일에 `이름=값` 형식으로 작성합니다. (git 에 올라가지 않음)
+3. 비밀 파일(알림 토큰 암호화 키, FCM 서비스 계정 JSON)은 `deploy/secrets/` 에 두면 컨테이너 안 `/run/secrets/` 로 읽기 전용 연결됩니다. (git 에 올라가지 않음)
+   ```bash
+   mkdir -p secrets && openssl rand -base64 32 > secrets/notification-token.key
+   # 컨테이너는 root 가 아닌 사용자(uid 10001)로 실행 → 폴더는 들어갈 수 있게(755), 키 파일은 그 사용자만 읽게(400)
+   sudo chmod 755 secrets
+   sudo chown 10001 secrets/notification-token.key && sudo chmod 400 secrets/notification-token.key
+   ```
+   소유자를 바꾸지 않고 `chmod 600` 만 하면 Linux 서버에서 컨테이너가 키를 못 읽어 시작이 멈춥니다. 키 파일을 잃어버리면 저장된 푸시 토큰을 복호화할 수 없으니 안전한 곳에 따로 백업합니다.
 4. `docker compose up -d --build`
+5. 기존 DB 를 업그레이드한 경우 백엔드 README 의 "기존 DB 업그레이드" 단계(알림 기본 설정 채우기)를 한 번 실행합니다.
 
 백엔드가 맞춰야 할 것:
 - 컨테이너 안에서 **8080 포트**로 실행
@@ -169,5 +192,6 @@ npx eas-cli@latest env:create --environment production --name EXPO_PUBLIC_API_UR
 | 접속이 안 됨 | 보안 그룹에 80 포트가 열렸는지, 유동 IP 가 연결됐는지, `docker compose ps` 에서 web 이 `running` 인지 |
 | 빌드 중 멈추거나 `Killed` | 메모리 부족 → Flavor 를 4GB 이상으로 키우기 |
 | 화면은 뜨는데 로그인·API 가 `502` | 백엔드가 없거나 꺼짐 → `docker compose logs backend` |
+| `pull access denied for eodiisseo-backend` | 백엔드 실행 방식을 고르지 않음 → `.env` 에 `COMPOSE_FILE=compose.yaml:compose.backend-build.yaml`(소스 빌드) 또는 `BACKEND_IMAGE=…`(레지스트리) 중 하나 설정 (4장) |
 | 새로고침하면 404 | `nginx.conf` 의 `try_files … /index.html` 이 빠졌는지 확인 |
 | `.env` 값을 바꿨는데 그대로 | `--build` 를 붙여 다시 빌드했는지 |

@@ -18,6 +18,10 @@ spring:
     open-in-view: false
   flyway:
     locations: classpath:db/migration
+    # 마이그레이션 폴더가 여러 개(db/migration, db/owned-runtime, db/rag-vector …)라 버전 번호가 폴더끼리 섞여 있음.
+    # 기본 폴더만 적용된 DB 에 나중에 다른 폴더를 켜면, 그 폴더의 '이미 지난 날짜' 버전을 Flyway 가 거부해 서버가 시작되지 않음
+    # → 아직 적용 안 된 버전이면 번호가 더 낮아도 적용 (이미 적용된 파일의 내용 변경 검사는 그대로)
+    out-of-order: true
 
 # 외부 API. 인증키는 OS 환경변수 또는 루트 .env 로 주입한다 (.env.example 참고)
 external:

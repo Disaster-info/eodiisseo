@@ -37,7 +37,7 @@ class CollectionCutoverRehearsalPostgresTest {
         String url=System.getenv("EODIISSEO_AUDIT_JDBC_URL");if(!"jdbc:postgresql://127.0.0.1:55433/postgres".equals(url)||!"true".equals(System.getenv("EODIISSEO_AUDIT_DISPOSABLE")))throw new IllegalStateException("Approved audit only");
         f.admin=new JdbcTemplate(new DriverManagerDataSource(url,"eodiisseo_audit",""));f.database="collection4b1_"+UUID.randomUUID().toString().replace("-","");f.admin.execute("create database "+f.database);
         var ds=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:55433/"+f.database,"eodiisseo_audit","");
-        Flyway.configure().dataSource(ds).locations("classpath:db/migration","classpath:db/owned-runtime","classpath:db/collection-executor","classpath:db/collection-projection","classpath:db/collection-operations").load().migrate();
+        Flyway.configure().outOfOrder(true).dataSource(ds).locations("classpath:db/migration","classpath:db/owned-runtime","classpath:db/collection-executor","classpath:db/collection-projection","classpath:db/collection-operations").load().migrate();
         f.sql=new JdbcTemplate(ds);assertThrows(IllegalStateException.class,()->CollectionCutoverRehearsal.requireSchema(f.sql));f.upgradeSource=f.sql.queryForObject("select source_id from data_source where endpoint_key='KMA_EARTHQUAKE'",UUID.class);
         upgradeRun=UUID.randomUUID();f.sql.update("insert into collection_run(run_id,source_id,mode,started_at,status,trigger_type) values(?,?,'LIVE',now(),'RUNNING','MANUAL')",upgradeRun,f.upgradeSource);
         upgradeDigest=f.sql.queryForObject("select md5(row_to_json(r)::text) from collection_run r where run_id=?",String.class,upgradeRun);
@@ -46,10 +46,10 @@ class CollectionCutoverRehearsalPostgresTest {
         String existingRawHash=f.sql.queryForObject("select md5(row_to_json(t)::text) from collection_raw_record t where record_id=?",String.class,existingRaw);
         String existingRevisionHash=f.sql.queryForObject("select md5(row_to_json(t)::text) from collection_raw_revision t where record_id=?",String.class,existingRaw);
         String existingCursorHash=f.sql.queryForObject("select md5(row_to_json(t)::text) from owned_collection_cursor t where source_id=?",String.class,f.upgradeSource);
-        Flyway.configure().dataSource(ds).locations(locations()).load().migrate();
+        Flyway.configure().outOfOrder(true).dataSource(ds).locations(locations()).load().migrate();
         assertEquals(existingRawHash,f.sql.queryForObject("select md5(row_to_json(t)::text) from collection_raw_record t where record_id=?",String.class,existingRaw));
         assertEquals(existingRevisionHash,f.sql.queryForObject("select md5(row_to_json(t)::text) from collection_raw_revision t where record_id=?",String.class,existingRaw));
-        assertEquals(existingCursorHash,f.sql.queryForObject("select md5(row_to_json(t)::text) from owned_collection_cursor t where source_id=?",String.class,f.upgradeSource));Flyway.configure().dataSource(ds).locations(locations()).load().validate();
+        assertEquals(existingCursorHash,f.sql.queryForObject("select md5(row_to_json(t)::text) from owned_collection_cursor t where source_id=?",String.class,f.upgradeSource));Flyway.configure().outOfOrder(true).dataSource(ds).locations(locations()).load().validate();
         assertEquals(upgradeDigest,f.sql.queryForObject("select md5(row_to_json(r)::text) from collection_run r where run_id=?",String.class,upgradeRun));
         assertEquals("LEGACY",f.sql.queryForObject("select state from collection_cutover_barrier",String.class));
         f.sql.execute("create table projection_tx_probe(id uuid primary key)");f.app=new AnnotationConfigApplicationContext();f.app.getEnvironment().setActiveProfiles("collection-projection-audit-only");f.app.registerBean("dataSource",DataSource.class,()->ds);f.app.register(OfficialCollectionProjectionPostgresTest.Config.class);f.app.refresh();f.manager=f.app.getBean("transactionManager",JpaTransactionManager.class);domain=f.app.getBean(OfficialCollectionProjectionPostgresTest.Fixture.class);

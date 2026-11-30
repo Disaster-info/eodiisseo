@@ -19,7 +19,13 @@ services:
   backend:
     # .env 의 COMPOSE_PROFILES=backend 일 때만 실행 (백엔드 이미지가 준비되기 전엔 웹만 띄울 수 있게)
     profiles: ["backend"]
-    image: ${BACKEND_IMAGE:-}
+    # 이 파일은 지정된 이미지만 실행 (승인된 릴리스·롤백 이미지가 현재 소스로 바뀌어 빌드되지 않게)
+    # 서버에서 소스로 직접 빌드하려면 .env 에 COMPOSE_FILE=compose.yaml:compose.backend-build.yaml (deploy/README.md 4장)
+    image: ${BACKEND_IMAGE:-eodiisseo-backend:local}
+    # 알림 토큰 암호화 키·FCM 서비스 계정 등 비밀 파일: deploy/secrets/ 에 두고 컨테이너에서는 읽기 전용 /run/secrets/ 로 봄
+    # backend.env 예: EODIISSEO_NOTIFICATION_TOKEN_KEY_PATH=/run/secrets/notification-token.key
+    volumes:
+      - ./secrets:/run/secrets:ro
     env_file:
       - path: backend.env # 백엔드 비밀값(DB 비밀번호, OAuth Client Secret 등). git 에 올리지 않음
         required: false

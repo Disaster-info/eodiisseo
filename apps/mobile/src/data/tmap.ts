@@ -15,8 +15,9 @@ export async function searchPois(keyword: string): Promise<Poi[]> {
   if (!res.ok) throw new Error(`TMAP ${res.status}`);
   if (res.status === 204) return [];
   const json = await res.json();
-  return ((json ?? []) as RawPoi[]).map(p => ({
-    id: p.id, name: p.name,
+  // TMAP 은 같은 장소의 출입구(정문·후문 등)를 같은 id 로 여러 개 돌려줌 → 화면 key 가 겹치지 않게 순번을 붙임 (id 는 key 로만 씀)
+  return ((json ?? []) as RawPoi[]).map((p, i) => ({
+    id: `${p.id}-${i}`, name: p.name,
     addr: [p.upperAddrName, p.middleAddrName, p.lowerAddrName].filter(Boolean).join(' '),
     // 앱의 기준 위치 형식(시·도 + 시·군·구)에 맞춤: '수원시 팔달구' → '경기 수원시'
     region: `${p.upperAddrName} ${p.middleAddrName.split(' ')[0]}`,

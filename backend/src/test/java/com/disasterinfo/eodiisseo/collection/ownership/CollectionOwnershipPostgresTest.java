@@ -27,7 +27,7 @@ class CollectionOwnershipPostgresTest {
         admin.execute("create database "+name);databases.add(name);return name;
     }
     DriverManagerDataSource dataSource(String name){return new DriverManagerDataSource(BASE+name,"eodiisseo_audit","");}
-    Flyway flyway(DriverManagerDataSource source){return Flyway.configure().dataSource(source).locations("classpath:db/migration").load();}
+    Flyway flyway(DriverManagerDataSource source){return Flyway.configure().outOfOrder(true).dataSource(source).locations("classpath:db/migration").load();}
     @BeforeAll void open(){
         if(!"true".equals(System.getenv("EODIISSEO_AUDIT_DISPOSABLE"))||!(BASE+"postgres").equals(System.getenv("EODIISSEO_AUDIT_JDBC_URL")))
             throw new IllegalStateException("Approved disposable 55433 cluster only");
@@ -63,7 +63,7 @@ class CollectionOwnershipPostgresTest {
         sql.update("update collection_job_lock set lease_until=clock_timestamp()-interval '1 second' where run_id=?",claim.run());
     }
     @Test void freshMigrationAndConstraintsExist(){
-        assertEquals(5,sql.queryForObject("select count(*) from flyway_schema_history where success and type='SQL'",Integer.class));
+        assertEquals(flyway(ds).info().all().length,sql.queryForObject("select count(*) from flyway_schema_history where success and type='SQL'",Integer.class));
         assertEquals(1,sql.queryForObject("select count(*) from pg_indexes where indexname='uq_run_owned_target_active'",Integer.class));
         assertThrows(RuntimeException.class,()->sql.update("insert into collection_target_lease(target_id,mode,fence_token) values(?,'LIVE',0)",target));
         assertThrows(RuntimeException.class,()->sql.update("insert into collection_target_lease(target_id,mode,fence_token,claim_id) values(?,'LIVE',1,?)",target,UUID.randomUUID()));

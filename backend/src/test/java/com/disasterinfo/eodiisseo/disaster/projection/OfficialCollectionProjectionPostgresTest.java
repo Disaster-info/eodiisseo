@@ -75,7 +75,7 @@ class OfficialCollectionProjectionPostgresTest {
         String url=System.getenv("EODIISSEO_AUDIT_JDBC_URL");if(!"jdbc:postgresql://127.0.0.1:55433/postgres".equals(url)||!"true".equals(System.getenv("EODIISSEO_AUDIT_DISPOSABLE")))throw new IllegalStateException("Approved disposable audit only");
         admin=new JdbcTemplate(new DriverManagerDataSource(url,"eodiisseo_audit",""));database="collection3_"+UUID.randomUUID().toString().replace("-","");admin.execute("create database "+database);
         var ds=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:55433/"+database,"eodiisseo_audit","");
-        Flyway.configure().dataSource(ds).locations("classpath:db/migration","classpath:db/owned-runtime","classpath:db/collection-executor","classpath:db/collection-projection").load().migrate();
+        Flyway.configure().outOfOrder(true).dataSource(ds).locations("classpath:db/migration","classpath:db/owned-runtime","classpath:db/collection-executor","classpath:db/collection-projection").load().migrate();
         sql=new JdbcTemplate(ds);sql.execute("create table projection_tx_probe(id uuid primary key)");
         sql.update("insert into data_source values(?,'SYNTHETIC rain','DISASTER','KMA_HEAVY_RAIN',5,true)",UUID.randomUUID());
         sql.update("insert into data_source values(?,'SYNTHETIC alias','DISASTER','MOIS_DISASTER_MESSAGES',5,true)",UUID.randomUUID());
@@ -241,7 +241,7 @@ class OfficialCollectionProjectionPostgresTest {
         try{
             var ds=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:55433/"+old,"eodiisseo_audit","");
             var locations=new String[]{"classpath:db/migration","classpath:db/owned-runtime","classpath:db/collection-executor"};
-            Flyway.configure().dataSource(ds).locations(locations).load().migrate();var db=new JdbcTemplate(ds);var tm=new DataSourceTransactionManager(ds);
+            Flyway.configure().outOfOrder(true).dataSource(ds).locations(locations).load().migrate();var db=new JdbcTemplate(ds);var tm=new DataSourceTransactionManager(ds);
             UUID source=db.queryForObject("select source_id from data_source where endpoint_key='KMA_EARTHQUAKE'",UUID.class),target=UUID.randomUUID();
             db.update("insert into collection_contract values('KMA_PORTAL_EQK_MSG',true)");db.update("insert into collection_target values(?,'synthetic-legacy','KMA_PORTAL_EQK_MSG',true)",target);
             db.update("insert into collection_source_assignment values(?,1,'KMA_EARTHQUAKE',?,'KMA_PORTAL_EQK_MSG','q','COMMON_COLLECTION_V1','SYNTHETIC old approval',true,true)",source,target);db.update("update data_source set collection_assignment_epoch=1 where source_id=?",source);
@@ -250,7 +250,7 @@ class OfficialCollectionProjectionPostgresTest {
             journal.start(claim,new Request(DAY,DAY,1,10,Duration.ofSeconds(3)),new Evidence(true,true,true,true,"SYNTHETIC old HTTP contract"));var attempt=journal.reserve(claim,1,1).orElseThrow();
             var reply=new Reply(200,"SYNTHETIC old empty raw".getBytes(),Duration.ZERO);var policy=new CollectionArchivePolicy(Duration.ofHours(1),"SYNTHETIC old retention",Set.of());journal.received(attempt,reply,policy.inspect(reply.body()),policy);journal.validated(attempt,0,0);owner.finish(claim,CollectionOwnership.Outcome.SUCCESS,()->journal.terminal(claim,State.COMPLETE,"COMPLETE_RESPONSE"));
             var before=db.queryForObject("select to_jsonb(e)::text from collection_http_execution e",String.class);var run=db.queryForObject("select to_jsonb(r)::text from collection_run r",String.class);var archive=db.queryForObject("select to_jsonb(a)::text from collection_http_archive a",String.class);
-            var flyway=Flyway.configure().dataSource(ds).locations("classpath:db/migration","classpath:db/owned-runtime","classpath:db/collection-executor","classpath:db/collection-projection").load();assertEquals(1,flyway.migrate().migrationsExecuted);flyway.validate();assertEquals(0,flyway.migrate().migrationsExecuted);
+            var flyway=Flyway.configure().outOfOrder(true).dataSource(ds).locations("classpath:db/migration","classpath:db/owned-runtime","classpath:db/collection-executor","classpath:db/collection-projection").load();assertEquals(1,flyway.migrate().migrationsExecuted);flyway.validate();assertEquals(0,flyway.migrate().migrationsExecuted);
             assertEquals(before,db.queryForObject("select (to_jsonb(e)-array['projection_required','domain_phase'])::text from collection_http_execution e",String.class));assertEquals(run,db.queryForObject("select to_jsonb(r)::text from collection_run r",String.class));assertEquals(archive,db.queryForObject("select to_jsonb(a)::text from collection_http_archive a",String.class));
             assertNull(db.queryForObject("select domain_phase from collection_http_execution",String.class));assertEquals(0,db.queryForObject("select count(*) from collection_projection_receipt",Integer.class));
         }finally{admin.execute("drop database "+old);}

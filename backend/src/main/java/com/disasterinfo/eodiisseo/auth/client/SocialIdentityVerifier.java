@@ -22,10 +22,13 @@ public class SocialIdentityVerifier {
     private final Clock clock;
     public SocialIdentityVerifier(@Value("${GOOGLE_CLIENT_IDS:}") String multipleClients,
         @Value("${GOOGLE_CLIENT_ID:}") String singleClient,
+        @Value("${GOOGLE_WEB_CLIENT_ID:}") String webClient,
         @Value("${KAKAO_APP_ID:}") String kakaoAppId,Clock clock) {
         var googleClients=multipleClients.isBlank()?singleClient:multipleClients;
         this.clock=clock;
         this.clients=new HashSet<>();for(var s:googleClients.split(",")) if(!s.isBlank()) clients.add(s.trim());
+        // 웹 코드 교환(OAuthCodeExchange)은 GOOGLE_WEB_CLIENT_ID 를 먼저 씀 → 그 ID 로 발급된 id_token 도 허용
+        if(!webClient.isBlank()) clients.add(webClient.trim());
         this.kakaoAppId=kakaoAppId;
         var factory=new SimpleClientHttpRequestFactory();factory.setConnectTimeout(Duration.ofSeconds(2));factory.setReadTimeout(Duration.ofSeconds(5));
         var decoder=NimbusJwtDecoder.withJwkSetUri("https://www.googleapis.com/oauth2/v3/certs")

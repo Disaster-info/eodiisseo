@@ -52,7 +52,9 @@ public class KmaWeatherProvider implements WeatherProvider {
         String sky=null;Instant skyAt=null;
         // SKY is not an observation category. Keep the valid-time interval separate from issuance time.
         try {
-            var forecastBase=now.atZone(KST).minusMinutes(45).withMinute(30).withSecond(0).withNano(0);
+            // 기상청은 HH30 으로 요청해도 baseTime 을 HH00 으로 돌려줌 → 아래 baseTime 검사와 맞도록 정각으로 요청.
+            // 한 시간 전 정각 발표분은 항상 공개돼 있고 예보가 다음 정각부터 6시간이라 현재 정각(target)이 늘 포함됨
+            var forecastBase=now.atZone(KST).minusHours(1).withMinute(0).withSecond(0).withNano(0);
             var forecasts=fetch("getUltraSrtFcst",forecastBase,grid);
             var target=now.atZone(KST).withMinute(0).withSecond(0).withNano(0);
             for(var f:forecasts) if("SKY".equals(f.get("category")) && target.toLocalDate().format(DateTimeFormatter.BASIC_ISO_DATE).equals(f.get("fcstDate")) && target.format(DateTimeFormatter.ofPattern("HHmm")).equals(f.get("fcstTime"))) {

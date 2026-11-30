@@ -23,6 +23,16 @@ PostgreSQL 접속과 PostGIS 공간 쿼리는 이 테스트의 검증 대상이 
 DB URL은 PostgreSQL JDBC URL로 설정하고, 대상 DB에는 PostGIS 확장이 준비되어 있어야 합니다.
 PostgreSQL JDBC 드라이버와 Hibernate Spatial을 포함하며 테이블이나 확장을 자동 생성하지 않습니다.
 
+## 처음 실행·기존 DB 업그레이드 체크
+
+- **필수 값**: `JWT_SECRET`(32바이트 이상)이 없으면 시작하지 않습니다. 알림 암호화(`eodiisseo.notification.crypto.enabled=true`)를 켜면 `EODIISSEO_NOTIFICATION_TOKEN_KEY_PATH`의 키 파일(32바이트 Base64 한 줄, `openssl rand -base64 32`)도 필요합니다.
+- **마이그레이션 폴더**: 운영은 `classpath:db/migration,classpath:db/owned-runtime`(RAG 벡터를 쓰면 `classpath:db/rag-vector` 추가)를 지정합니다. 폴더끼리 버전 번호가 섞여 있어 `application.yml`에서 `spring.flyway.out-of-order=true`를 켜 둡니다. 이 설정이 없으면 기본 폴더만 적용된 DB에 `owned-runtime`을 처음 켤 때 "Detected resolved migration not applied"로 시작이 멈춥니다.
+- **기존 회원 알림 기본 설정**: 가입 시 자동 생성은 새 회원에게만 적용됩니다. 기존 DB를 업그레이드했다면 한 번 실행합니다. (`apply` 없이 실행하면 대상 수만 확인)
+  ```bash
+  psql "<접속 정보>" -v apply=true -f backend/scripts/database/initialize-notification-settings.sql
+  ```
+- **macOS·Linux**: `./gradlew`로 실행합니다. `backend/scripts/database/*.ps1` 운영 스크립트는 PowerShell(`pwsh`)이 필요합니다.
+
 ## 계층 구조
 
 기능(도메인)별 패키지 안에 Controller → Service → Repository 계층을 두고, 계층 간 데이터는 DTO로 주고받습니다.
