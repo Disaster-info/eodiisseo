@@ -1,5 +1,39 @@
 # 상황 기반 재난 챗봇 연동
 
+## 외부 AI 처리 동의
+
+`GET /api/v1/members/me/ai-consent`와 `PATCH /api/v1/members/me/ai-consent`는 기존 Bearer 인증을 사용한다. GET에는 본문이 없다. PATCH는 사용자가 동의 또는 거부를 명시적으로 선택했을 때만 전송한다. 철회는 `false`를 보낸다. 회원 ID와 세션 ID는 인증 정보에서 확인한다.
+
+```json
+{"consented":true}
+```
+
+두 API의 HTTP 200 응답은 같은 형식이다. 아래는 서버 처리가 활성화되어 있고 사용자가 동의한 경우다.
+
+```json
+{"hasRecord":true,"consented":true,"explicitlyDenied":false,"processingEnabled":true}
+```
+
+| 상태 | hasRecord | consented | explicitlyDenied |
+| --- | --- | --- | --- |
+| 동의 기록 없음 | false | false | false |
+| 동의를 부여한 세션이 유효함 | true | true | false |
+| 명시적 거부 또는 철회 | true | false | true |
+| 동의한 세션이 만료·로그아웃됨 | true | false | false |
+
+`processingEnabled`는 서버 설정이다. 모델 사용 자격에는 `processingEnabled`와 `consented`가 모두 필요하지만 실제 요청은 상황에 따라 기본 안내를 반환할 수 있다. 동의 조회나 서버 설정 변경은 동의 기록을 생성하지 않는다. 누락, `null`, 문자열 또는 다른 필드가 포함된 PATCH는 HTTP 400을 반환한다. 미인증·만료·로그아웃 세션은 HTTP 401을 반환한다.
+
+첫 챗봇 사용 시 GET으로 상태를 확인하고, AI 기능과 전달 범위를 설명한 뒤 사용자가 명시적으로 고른 값을 PATCH로 보낸다. 상황 설명에는 로컬에서 최소화한 질문 의도, 재난 유형 및 상황, 필요한 최소 대화 문맥, 검증된 안전수칙·공식 사실·승인 자료가 전달될 수 있다. 질문 원문, 정밀 좌표, 좌표에서 얻은 날씨·대피시설 값은 서버 내부에서 처리한다.
+
+동의를 부여한 세션이 만료되거나 로그아웃되면 다음 로그인 후 유효한 동의가 없는 상태가 된다. 이때 모델을 사용하려면 사용자에게 다시 동의를 받는다. 다른 로그인 세션이 생기더라도 기존 동의를 부여한 세션이 여전히 유효하면 기존 세션 정책을 따른다. 명시적 거부 또는 철회 후 긴급 질문은 저장 없는 기본 안내를 받을 수 있다. 이 경로에는 `conversationId`가 없으므로 반환된 ID가 있을 때만 후속 요청에 전달한다. 위치 기반 조회에는 아래의 별도 위치 동의와 선택 `location` 필드를 적용한다.
+
+운영 Compose의 백엔드 서비스에 아래 환경변수를 추가한다. 운영 DB의 기존 소유 기능 마이그레이션을 사용한다. 설정을 적용해도 사용자 동의가 자동 생성되지는 않는다.
+
+```yaml
+environment:
+  EODIISSEO_AI_EXTERNAL_PROCESSING_ENABLED: "true"
+```
+
 ## HTTP
 
 `POST /api/v1/ai/guidance`에 기존 Bearer 인증과 JSON 요청을 사용한다.

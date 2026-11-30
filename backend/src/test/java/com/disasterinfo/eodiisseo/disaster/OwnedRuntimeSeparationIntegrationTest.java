@@ -75,13 +75,18 @@ class OwnedRuntimeSeparationIntegrationTest {
         open(true);
     }
     private void open(boolean situationalEnabled) {
-        app=new SpringApplicationBuilder(EodiisseoApplication.class,Providers.class).web(WebApplicationType.SERVLET)
-            .run("--spring.profiles.active=owned-runtime-integration","--server.address=127.0.0.1","--server.port=0",
+        open(situationalEnabled, System.getenv("EODIISSEO_AI_EXTERNAL_PROCESSING_ENABLED") == null ? true : null);
+    }
+    private void open(boolean situationalEnabled, Boolean processingEnabled) {
+        var settings = new ArrayList<>(List.of(
+                "--spring.profiles.active=owned-runtime-integration","--server.address=127.0.0.1","--server.port=0",
                 "--spring.datasource.url="+url,"--spring.datasource.username=eodiisseo_audit","--spring.datasource.password=",
                 "--EODIISSEO_NOTIFICATION_TOKEN_KEY_PATH="+key,"--JWT_SECRET=owned-separation-test-only-0123456789abcdef",
-                "--eodiisseo.ai.external-processing.enabled=true","--logging.level.root=WARN",
-                "--EODIISSEO_AI_SITUATIONAL_ENABLED="+situationalEnabled,
-                "--eodiisseo.ai.summary.max-retries=2","--eodiisseo.ai.summary.retry-delay=PT10M");
+                "--logging.level.root=WARN", "--EODIISSEO_AI_SITUATIONAL_ENABLED="+situationalEnabled,
+                "--eodiisseo.ai.summary.max-retries=2","--eodiisseo.ai.summary.retry-delay=PT10M"));
+        if (processingEnabled != null) settings.add("--eodiisseo.ai.external-processing.enabled="+processingEnabled);
+        app=new SpringApplicationBuilder(EodiisseoApplication.class,Providers.class).web(WebApplicationType.SERVLET)
+            .run(settings.toArray(String[]::new));
         sql=app.getBean(JdbcTemplate.class);tx=new TransactionTemplate(app.getBean(PlatformTransactionManager.class));
     }
     @AfterAll void stop() throws Exception {
@@ -347,7 +352,14 @@ class OwnedRuntimeSeparationIntegrationTest {
         consent.record(inFlight.memberId(), inFlight.sessionId(), true);
         var fake = app.getBean(FakeChat.class);
         int before = fake.calls.get();
-        fake.duringGeneration = () -> consent.record(inFlight.memberId(), inFlight.sessionId(), false);
+        fake.duringGeneration = () -> {
+            try {
+                assertThat(http(inFlight, "PATCH", "/api/v1/members/me/ai-consent",
+                        Map.of("consented", false)).statusCode()).isEqualTo(200);
+            } catch (Exception failed) {
+                throw new AssertionError("HTTP withdrawal failed", failed);
+            }
+        };
         try {
             var response = http(inFlight, "POST", "/api/v1/ai/guidance", Map.of("question", raw));
             assertThat(response.statusCode()).isEqualTo(200);
@@ -365,6 +377,80 @@ class OwnedRuntimeSeparationIntegrationTest {
         assertThat(http(member,"POST","/api/v1/ai/guidance",Map.of("question",raw)).body()).contains("FALLBACK");
         app.getBean(AuthService.class).withdraw(member);
         assertThat(sql.queryForObject("select count(*) from ai_answer where member_id=?",Long.class,member.memberId())).isZero();
+    }
+
+    @Test @Order(4) void aiConsentHttpIsExplicitSessionBoundAndMemberScoped() throws Exception {
+        String path = "/api/v1/members/me/ai-consent";
+        var member = actor();
+        var other = actor();
+        var mapper = app.getBean(tools.jackson.databind.ObjectMapper.class);
+        assertThat(http(null, "GET", path, null).statusCode()).isEqualTo(401);
+        assertThat(http(null, "PATCH", path, Map.of("consented", true)).statusCode()).isEqualTo(401);
+        var absent = http(member, "GET", path, null);
+        assertThat(absent.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(absent.body())).isEqualTo(mapper.readTree("""
+                {"hasRecord":false,"consented":false,"explicitlyDenied":false,"processingEnabled":true}
+                """));
+        for (Object invalid : List.of(Map.of(), Map.of("consented", "false"),
+                Map.of("consented", true, "memberId", other.memberId()), Map.of("consented", true, "sessionId", other.sessionId()))) {
+            assertThat(http(member, "PATCH", path, invalid).statusCode()).isEqualTo(400);
+        }
+        assertThat(sql.queryForObject("select count(*) from ai_external_consent where member_id in (?,?)",
+                Long.class, member.memberId(), other.memberId())).isZero();
+        var granted = http(member, "PATCH", path, Map.of("consented", true));
+        assertThat(granted.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(granted.body())).isEqualTo(mapper.readTree("""
+                {"hasRecord":true,"consented":true,"explicitlyDenied":false,"processingEnabled":true}
+                """));
+        assertThat(sql.queryForObject("select granted_session_id from ai_external_consent where member_id=?",
+                UUID.class, member.memberId())).isEqualTo(member.sessionId());
+        assertThat(mapper.readTree(http(other, "GET", path, null).body()).path("hasRecord").asBoolean()).isFalse();
+        var declined = http(member, "PATCH", path, Map.of("consented", false));
+        assertThat(declined.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(declined.body())).isEqualTo(mapper.readTree("""
+                {"hasRecord":true,"consented":false,"explicitlyDenied":true,"processingEnabled":true}
+                """));
+        var urgent = http(member, "POST", "/api/v1/ai/guidance", Map.of("question", "침수로 갇혔어요"));
+        assertThat(urgent.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(urgent.body()).has("conversationId")).isFalse();
+        assertThat(chatStorage(member)).containsExactly(0L, 0L, 0L);
+
+        String fixture = "ai-consent-" + UUID.randomUUID();
+        var auth = app.getBean(AuthService.class);
+        var first = principal(auth.login("GOOGLE", fixture).body());
+        assertThat(http(first, "PATCH", path, Map.of("consented", true)).statusCode()).isEqualTo(200);
+        auth.logout(first);
+        assertThat(http(first, "GET", path, null).statusCode()).isEqualTo(401);
+        assertThat(http(first, "PATCH", path, Map.of("consented", false)).statusCode()).isEqualTo(401);
+        var next = principal(auth.login("GOOGLE", fixture).body());
+        assertThat(mapper.readTree(http(next, "GET", path, null).body())).isEqualTo(mapper.readTree("""
+                {"hasRecord":true,"consented":false,"explicitlyDenied":false,"processingEnabled":true}
+                """));
+    }
+
+    @Test @Order(95) void aiConsentHttpSeparatesServerActivationFromValidGrant() throws Exception {
+        var member = actor();
+        String path = "/api/v1/members/me/ai-consent";
+        app.close();
+        try {
+            open(true, false);
+            var mapper = app.getBean(tools.jackson.databind.ObjectMapper.class);
+            var status = http(member, "PATCH", path, Map.of("consented", true));
+            assertThat(status.statusCode()).isEqualTo(200);
+            assertThat(mapper.readTree(status.body())).isEqualTo(mapper.readTree("""
+                    {"hasRecord":true,"consented":true,"explicitlyDenied":false,"processingEnabled":false}
+                    """));
+            assertThat(app.getBean(ExternalAiConsentService.class).permits(member.memberId())).isFalse();
+            var fake = app.getBean(FakeChat.class);
+            int before = fake.calls.get();
+            var response = http(member, "POST", "/api/v1/ai/guidance", Map.of("question", "지진 대피 방법"));
+            assertThat(response.statusCode()).isEqualTo(200);
+            assertThat(mapper.readTree(response.body()).path("answerType").asText()).isEqualTo("FALLBACK");
+            assertThat(fake.calls.get()).isEqualTo(before);
+        } finally {
+            if (app != null) app.close();
+            open();
+        }
     }
 
     @Test @Order(4) void urgentGuidanceAfterRefusalOrRevocationNeverStoresOrReusesContext() throws Exception {
@@ -440,7 +526,7 @@ class OwnedRuntimeSeparationIntegrationTest {
     @EnabledIfEnvironmentVariable(named="EODIISSEO_CHAT_LIVE_AUDIT", matches="true")
     void situationalChatUsesActualOllamaForConsentedTurn() throws Exception {
         var member = actor();
-        app.getBean(ExternalAiConsentService.class).record(member.memberId(), member.sessionId(), true);
+        assertThat(http(member, "PATCH", "/api/v1/members/me/ai-consent", Map.of("consented", true)).statusCode()).isEqualTo(200);
         var mapper = app.getBean(tools.jackson.databind.ObjectMapper.class);
         var questions = List.of("산불에 대비하려고 합니다. 실외에 있어요", "지진 대비 방법이 궁금해요. 실내에 있어요",
                 "산불 행동요령이 궁금합니다. 실외에 있어요", "호우에 대비하려고 합니다. 실내에 있어요");
