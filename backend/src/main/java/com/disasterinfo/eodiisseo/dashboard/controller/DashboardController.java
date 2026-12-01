@@ -42,6 +42,7 @@ public class DashboardController {
                                        @RequestParam(required = false) String interestAreaId) {
         MemberPrincipal member = requirePrincipal(principal);
         var response = dashboard.getDashboard(member.memberId(), member.sessionId(), new DashboardQuery(latitude, longitude, interestAreaId));
+        if(feeds==null && coverage==null)return response;
         return new DashboardResponse(response.baseLocation(), response.weather(), response.weatherStatus(),
                 response.majorDisasters(), feeds==null?null:feeds.read(),majorDisasterStatus());
     }
