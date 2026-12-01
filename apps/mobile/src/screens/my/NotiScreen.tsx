@@ -3,12 +3,13 @@ import { router } from 'expo-router';
 import { Pressable, Text, View } from 'react-native';
 import { AppSwitch, Card, Chip, Empty, Header, Icon, Label, Page, notify, useTheme } from '../../components/ui';
 import { Noti, errText } from '../../data/server';
+import { androidPushAvailable, registerPush, unregisterPush } from '../../data/push';
 import { LEVELS } from '../../data/types';
 import { useApp } from '../../store/AppContext';
 
 export default function NotiScreen() {
   const { C, s } = useTheme();
-  const { noti, notiState, loadNoti, setNoti, areas } = useApp();
+  const { member, noti, notiState, loadNoti, setNoti, areas } = useApp();
   const targets = noti.areaIds.filter(a => areas.some(x => x.id === a)); // 삭제된 관심지역은 자동 제외
   // 서버에 저장. 실패하면 서버 값으로 되돌아가고 안내
   const save = (change: Partial<Noti>) => { setNoti(change).catch(e => notify('알림 설정을 저장하지 못했어요', errText(e))); };
@@ -29,12 +30,19 @@ export default function NotiScreen() {
           <View style={[s.row, { gap: 12 }]}>
             <Icon name="notifications" size={22} color={C.primary} />
             <Text style={[s.bold, { flex: 1 }]}>재난 알림 받기</Text>
-            <AppSwitch accessibilityLabel="재난 알림 받기" value={noti.on} onValueChange={on => save({ on })} />
+            <AppSwitch accessibilityLabel="재난 알림 받기" value={noti.on} onValueChange={on => {
+              save({ on });
+              if (!on && member) void unregisterPush(member.id).catch(() => {});
+            }} />
           </View>
         </Card>
 
         {noti.on && (
           <>
+            {androidPushAvailable() && member && <Card onPress={() => {
+              void registerPush(member.id).then(() => notify('기기에 알림을 연결했어요'),
+                failure => notify('기기 알림을 연결하지 못했어요', errText(failure)));
+            }}><Text style={s.bold}>이 기기에 알림 연결</Text></Card>}
             <Card>
               <Label icon="star" text="알림 받을 관심지역" />
               {areas.length === 0 ? (

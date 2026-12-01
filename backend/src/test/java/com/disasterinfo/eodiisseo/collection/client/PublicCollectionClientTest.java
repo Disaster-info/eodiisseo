@@ -28,6 +28,25 @@ class PublicCollectionClientTest {
         server.expect(anything()).andRespond(withSuccess("{\"header\":{\"resultCode\":\"30\"}}",MediaType.APPLICATION_JSON));
         assertEquals(502,assertThrows(ApiProblem.class,()->client.fetch("SAFETYDATA_DISASTER_MESSAGE",()->{})).status());server.verify();
     }
+
+    @Test void parsesWarningRegionNamesWithoutSplittingTheirInternalSpaces() {
+        var raw=("# REG_ID TM_ST TM_ED REG_SP REG_UP REG_KO REG_NAME\n"
+                +"L1010000 200507010000 210012310000 00000002 L1000000 경기도 북부   경기도 북부 지역\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var row=KmaWarningRegionSnapshot.decode(raw);
+        var item=(Map<?,?>)((List<?>)row.payload().get("rows")).getFirst();
+        assertEquals("경기도 북부 지역",item.get("name"));
+        assertEquals("LAND",item.get("domain"));
+        assertArrayEquals(raw,Base64.getDecoder().decode(row.payload().get("originalBase64").toString()));
+    }
+
+    @Test @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named="EODIISSEO_KMA_REGION_FIXTURE",matches=".+")
+    void parsesTheCompleteProviderSnapshot() throws Exception {
+        var raw=java.nio.file.Files.readAllBytes(java.nio.file.Path.of(System.getenv("EODIISSEO_KMA_REGION_FIXTURE")));
+        var row=KmaWarningRegionSnapshot.decode(raw);
+        System.out.println("KMA_REGION_VERIFIED "+((List<?>)row.payload().get("rows")).size());
+        assertFalse(((List<?>)row.payload().get("rows")).isEmpty());
+    }
     @Test void duplicatedPagesAndChangingTotalsAreRejected(){
         server.expect(anything()).andRespond(withSuccess(page(2,Map.of("SN",1)),MediaType.APPLICATION_JSON));
         server.expect(anything()).andRespond(withSuccess(page(2,Map.of("SN",1)),MediaType.APPLICATION_JSON));

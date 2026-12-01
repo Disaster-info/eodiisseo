@@ -108,6 +108,44 @@ class KmaNoticeCollectionPostgresTest {
                 .read().get("earthquakes")).get("dataStatus"));
     }
 
+    @Test void aLateRegisteredMessageCanBecomeAnAlertCandidateAfterActivation() {
+        String endpoint="SAFETYDATA_DISASTER_MESSAGE";
+        UUID source=(UUID)db.one("select source_id from data_source where endpoint_key=?",endpoint).get("source_id");
+        Instant start=Instant.parse("2026-11-29T10:00:00Z");
+        UUID run=UUID.randomUUID();
+        db.update("insert into collection_run(run_id,source_id,mode,started_at,finished_at,status,trigger_type) values(?,?,'LIVE',?,?,'SUCCESS','SCHEDULED')",
+                run,source,start,start.plusSeconds(600));
+        var intake=new AnnouncementAlertIntake(db);
+        intake.stage(source,endpoint,run,start);
+        Instant detected=start.plusSeconds(900);
+        var writer=new CollectionRecordWriter(db,json,mock(VerifiedIncidentService.class));
+        var row=new CollectedRecord("delayed",Map.of("SN","delayed","CRT_DT","2026/11/29 19:02:00",
+                "REG_YMD","2026/11/29 19:12:01.123456789","MSG_CN","SYNTHETIC delayed notice"));
+        writer.save(source,endpoint,List.of(row),detected);
+        intake.stage(source,endpoint,run,detected);
+        intake.stage(source,endpoint,run,detected);
+        assertEquals(1,db.count("select count(*) from collection_announcement_alert_candidate"));
+    }
+
+    @Test void allShelterProvidersKeepDistinctIdsAndRejectUnconfirmedCivilOperation() {
+        var writer=new CollectionRecordWriter(db,json,mock(VerifiedIncidentService.class));
+        var now=Instant.parse("2026-12-01T06:00:00Z");
+        var record=new CollectedRecord("11110:7",Map.of("VT_ACMDFCLTY_NM","SYNTHETIC shelter","LA","37.5","LO","127.0","USE_SE_CD","1"));
+        for(String name:List.of("SAFETYDATA_EARTHQUAKE_SHELTER","SAFETYDATA_EARTHQUAKE_HOUSING","SAFETYDATA_VICTIM_HOUSING")) {
+            UUID id=(UUID)db.one("select source_id from data_source where endpoint_key=?",name).get("source_id");
+            writer.save(id,name,List.of(record),now);
+        }
+        UUID civil=(UUID)db.one("select source_id from data_source where endpoint_key='CIVIL_SHELTER'").get("source_id");
+        var civilPayload=Map.<String,Object>of("FCLT_NM","SYNTHETIC civil","LAT_EPSG4326",37.5,
+                "LOT_EPST4326",127.0,"FCLTLOC_GRND_UDGD","지하","OPER_STTS","사용중","RMV_YMD","");
+        writer.save(civil,"CIVIL_SHELTER",List.of(new CollectedRecord(record.key(),civilPayload)),now);
+        assertEquals(4,db.count("select count(distinct shelter_id) from shelter where active"));
+        assertEquals(4,db.count("select count(distinct shelter_type) from shelter where active"));
+        assertEquals(1,db.count("select count(*) from shelter where shelter_type='CIVIL_DEFENSE' and is_underground"));
+        UUID original=com.disasterinfo.eodiisseo.common.util.UuidV5.of("SAFETYDATA:DSSP-IF-10943:"+record.key());
+        assertEquals(1,db.count("select count(*) from shelter where shelter_id=?",original));
+    }
+
     @Test @EnabledIfEnvironmentVariable(named="EODIISSEO_FOREST_RISK_LIVE_TEST", matches="true")
     void actualForestCountyDataIsPersistedAsForecastWithBudget() {
         var env=new MockEnvironment()

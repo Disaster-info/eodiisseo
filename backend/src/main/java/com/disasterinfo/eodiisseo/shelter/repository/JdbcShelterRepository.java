@@ -29,7 +29,6 @@ public class JdbcShelterRepository implements ShelterRepository {
     // 지금 대피소 제공처는 SD-001 하나다. data_source는 V2026102703 마이그레이션이 등록한다.
     // 제공처가 늘면 Shelter가 자신의 제공처를 갖도록 바꾼다.
     static final String SOURCE_ENDPOINT_KEY = "SAFETYDATA_EARTHQUAKE_SHELTER";
-    private static final String ORGANIZATION = "행정안전부";
 
     private static final String UPSERT = """
             insert into shelter(shelter_id, source_id, source_record_key, name, address, point,
@@ -44,10 +43,10 @@ public class JdbcShelterRepository implements ShelterRepository {
             """;
 
     private static final String SELECT = """
-            select shelter_id, source_record_key, name, address,
+            select shelter_id, source_record_key, shelter.name, address,
                    ST_Y(point::geometry) as latitude, ST_X(point::geometry) as longitude,
-                   shelter_type, capacity, is_underground, source_updated_at
-            from shelter
+                   shelter_type, capacity, is_underground, source_updated_at, s.name as organization
+            from shelter join data_source s using(source_id)
             """;
 
     private final JdbcTemplate jdbc;
@@ -86,7 +85,7 @@ public class JdbcShelterRepository implements ShelterRepository {
 
     @Override
     public Optional<Shelter> findById(UUID id) {
-        return jdbc.query(SELECT + " where shelter_id = ? and active and point is not null", this::map, id)
+        return jdbc.query(SELECT + " where shelter_id = ? and shelter.active and point is not null", this::map, id)
                 .stream().findFirst();
     }
 
@@ -94,7 +93,7 @@ public class JdbcShelterRepository implements ShelterRepository {
     public List<Shelter> findWithin(double latitude, double longitude, double radiusMeters) {
         // use_spheroid=false: 구면 거리로 비교해 ShelterService의 하버사인 직선거리와 기준을 맞춘다
         return jdbc.query(SELECT + """
-                 where active and point is not null
+                 where shelter.active and point is not null
                    and ST_DWithin(point, ST_SetSRID(ST_MakePoint(?, ?), 4326)::geography, ?, false)
                 """, this::map, longitude, latitude, radiusMeters);
     }
@@ -111,7 +110,7 @@ public class JdbcShelterRepository implements ShelterRepository {
                 ShelterType.valueOf(rs.getString("shelter_type")),
                 rs.getObject("capacity", Integer.class),
                 rs.getObject("is_underground", Boolean.class),
-                ORGANIZATION,
+                rs.getString("organization"),
                 updatedAt == null ? null : updatedAt.toInstant());
     }
 }

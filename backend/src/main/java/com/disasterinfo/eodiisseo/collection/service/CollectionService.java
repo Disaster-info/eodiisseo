@@ -36,8 +36,8 @@ public class CollectionService {
             var configured=client.configuredSources();
             var sources=repository.sources(source,shelters);
             if(source==null&&!shelters) {
-                var optional=Set.of("SAFETYDATA_EARTHQUAKE_SHELTER","FOREST_WILDFIRE_RISK");
-                sources=sources.stream().filter(row->!optional.contains(row.get("endpoint_key"))
+                sources=sources.stream().filter(row->!(com.disasterinfo.eodiisseo.collection.client.PublicCollectionClient
+                        .shelterSource((String)row.get("endpoint_key")) || Set.of("FOREST_WILDFIRE_RISK","KMA_HUB_REGION").contains(row.get("endpoint_key")))
                         ||configured.contains(row.get("endpoint_key"))).toList();
             }
             if(sources.isEmpty())throw ApiProblem.bad("수집 제공처를 확인하세요.");

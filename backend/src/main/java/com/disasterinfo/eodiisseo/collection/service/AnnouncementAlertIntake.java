@@ -17,12 +17,21 @@ class AnnouncementAlertIntake {
 
     void stage(UUID source, String endpoint, UUID run, Instant observed) {
         if (!java.util.Set.of("SAFETYDATA_DISASTER_MESSAGE","KMA_WARNING","KMA_EARTHQUAKE").contains(endpoint)) return;
+        if (db.update("""
+                insert into collection_announcement_alert_baseline(source_id,initialized_at) values (?,?)
+                on conflict(source_id) do nothing
+                """, source, observed) == 1) return;
         db.update("""
                 with baseline as (
-                    select max(finished_at) as last_success from collection_run
-                    where source_id=? and mode='LIVE' and status='SUCCESS'
+                    select initialized_at, greatest(initialized_at, (
+                        select max(finished_at) from collection_run r
+                        where r.source_id=b.source_id and mode='LIVE' and status='SUCCESS'
+                    )) as last_success
+                    from collection_announcement_alert_baseline b where source_id=?
                 ), timed as (
                     select r.record_id,v.revision_no,
+                        case when ?='SAFETYDATA_DISASTER_MESSAGE'
+                             then replace(v.payload->>'REG_YMD','/','-') end as registered,
                         case when ?='SAFETYDATA_DISASTER_MESSAGE' then replace(v.payload->>'CRT_DT','/','-')
                              when v.payload->>'tmFc' ~ '^[0-9]{12}$'
                              then concat(substr(v.payload->>'tmFc',1,4),'-',substr(v.payload->>'tmFc',5,2),'-',
@@ -35,13 +44,20 @@ class AnnouncementAlertIntake {
                     select record_id,revision_no,
                         case when issued ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}(:[0-9]{2})?$'
                              and pg_input_is_valid(issued,'timestamp')
-                        then issued::timestamp at time zone 'Asia/Seoul' end as published_at
+                        then issued::timestamp at time zone 'Asia/Seoul' end as published_at,
+                        case when registered ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?$'
+                             and pg_input_is_valid(registered,'timestamp')
+                        then registered::timestamp at time zone 'Asia/Seoul' end as registered_at
                     from timed
                 )
                 insert into collection_announcement_alert_candidate
                 select record_id,revision_no,?,published_at,?,'RECIPIENT_MAPPING_UNVERIFIED'
-                from published cross join baseline where published_at > last_success and published_at <= ?
+                from published cross join baseline
+                where published_at > initialized_at and published_at <= ?
+                  and published_at >= cast(? as timestamptz) - interval '30 minutes'
+                  and (published_at > last_success or
+                      (registered_at > last_success and registered_at >= published_at and registered_at <= ?))
                 on conflict(record_id) do nothing
-                """, source, endpoint, source, observed, run, observed, observed);
+                """, source, endpoint, endpoint, source, observed, run, observed, observed, observed, observed);
     }
 }

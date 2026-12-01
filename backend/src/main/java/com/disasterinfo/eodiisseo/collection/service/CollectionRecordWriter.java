@@ -27,26 +27,60 @@ public class CollectionRecordWriter {
                 db.update("insert into collection_raw_revision values(?,?,?::jsonb,?,?)",id,version,raw,hash,now);
             }
             if(endpoint.equals("KMA_EARTHQUAKE"))incidents.normalize(source,Provider.EARTHQUAKE,record.payload(),raw,now);
-            if(endpoint.equals("SAFETYDATA_EARTHQUAKE_SHELTER"))shelter(source,record,raw,now);
+            if(com.disasterinfo.eodiisseo.collection.client.PublicCollectionClient.shelterSource(endpoint))
+                shelter(source,endpoint,record,raw,now);
         }
         return records.size();
     }
-    private void shelter(UUID source,CollectedRecord record,String raw,Instant now){
-        var p=record.payload();String name=Objects.toString(p.get("VT_ACMDFCLTY_NM"),"");
-        if(name.isBlank()||name.length()>200)throw new IllegalArgumentException("Invalid shelter name");
-        String canonicalKey="SAFETYDATA:DSSP-IF-10943:"+record.key();
+    private void shelter(UUID source,String endpoint,CollectedRecord record,String raw,Instant now){
+        var p=record.payload();
+        boolean civil="CIVIL_SHELTER".equals(endpoint);
+        String name=Objects.toString(p.get(civil?"FCLT_NM":"VT_ACMDFCLTY_NM"),"");
+        String prefix=switch(endpoint){
+            case "SAFETYDATA_EARTHQUAKE_HOUSING" -> "SAFETYDATA:DSSP-IF-20661:";
+            case "SAFETYDATA_VICTIM_HOUSING" -> "SAFETYDATA:DSSP-IF-10945:";
+            case "CIVIL_SHELTER" -> "DATA_GO_KR:CIVIL_SHELTER:";
+            default -> "SAFETYDATA:DSSP-IF-10943:";
+        };
+        String type=switch(endpoint){
+            case "SAFETYDATA_EARTHQUAKE_HOUSING" -> "EARTHQUAKE_TEMPORARY";
+            case "SAFETYDATA_VICTIM_HOUSING" -> "TEMPORARY_HOUSING";
+            case "CIVIL_SHELTER" -> "CIVIL_DEFENSE";
+            default -> "EARTHQUAKE_OUTDOOR";
+        };
+        String canonicalKey=prefix+record.key();
         UUID canonicalId=com.disasterinfo.eodiisseo.common.util.UuidV5.of(canonicalKey);
-        if("0".equals(Objects.toString(p.get("USE_SE_CD"),""))){db.update("update shelter set active=false where source_id=? and source_record_key=?",source,canonicalKey);return;}
-        Double lat=number(p.get("LA")),lon=number(p.get("LO"));
-        if((lat==null)!=(lon==null)||lat!=null&&(lat < -90||lat > 90||lon < -180||lon > 180))throw new IllegalArgumentException("Invalid shelter coordinates");
-        Integer capacity=null;Object value=p.get("VT_ACMD_PSBL_NMPR");if(value!=null&&!value.toString().isBlank()){
+        String use=Objects.toString(p.get("USE_SE_CD"),"");
+        boolean listed=civil ? "사용중".equals(p.get("OPER_STTS")) && text(p,"RMV_YMD")==null
+                : use.isEmpty() || "1".equals(use);
+        if(!listed){db.update("update shelter set active=false where source_id=? and source_record_key=?",source,canonicalKey);return;}
+        if(name.isBlank()||name.length()>200)return; // Keep the original, withhold invalid geographic projections.
+        Double lat=number(p.get(civil?"LAT_EPSG4326":"LA")),lon=number(p.get(civil?"LOT_EPST4326":"LO"));
+        if(lat==null||lon==null||!com.disasterinfo.eodiisseo.common.util.GeoUtils.isNearKorea(lat,lon))return;
+        Integer capacity=null;Object value=p.get(civil?"MAX_ACTC_PERNE":"VT_ACMD_PSBL_NMPR");if(value!=null&&!value.toString().isBlank()){
             try{capacity=new java.math.BigDecimal(value.toString()).intValueExact();}catch(Exception e){capacity=null;}
             if(capacity!=null&&capacity<0)capacity=null;
         }
-        String address=Objects.toString(p.get("RN_DTL_ADRES"),Objects.toString(p.get("EQK_ACMDFCLTY_ADRES"),null));
-        db.update("insert into shelter(shelter_id,source_id,source_record_key,name,address,point,collected_at,additional_info,active,shelter_type,capacity) values(?,?,?,?,?,case when ?::double precision is null then null else ST_SetSRID(ST_MakePoint(?::double precision,?::double precision),4326)::geography end,?,?::jsonb,true,'EARTHQUAKE_OUTDOOR',?) on conflict(source_id,source_record_key) do update set name=excluded.name,address=excluded.address,point=excluded.point,collected_at=excluded.collected_at,additional_info=excluded.additional_info,active=true,capacity=excluded.capacity",canonicalId,source,canonicalKey,name,address,lat,lon,lat,now,raw,capacity);
+        String address=civil?text(p,"ROAD_NM_WHOL_ADDR","LCTN_WHOL_ADDR"):
+                text(p,"RN_DTL_ADRES","EQK_ACMDFCLTY_ADRES","DTL_ADRES");
+        Boolean underground=switch(Objects.toString(p.get(civil?"FCLTLOC_GRND_UDGD":"UNDGRND_AT"),"")){
+            case "지하","Y" -> true;
+            case "지상","N" -> false;
+            default -> null;
+        };
+        db.update("""
+                insert into shelter(shelter_id,source_id,source_record_key,name,address,point,collected_at,
+                                    additional_info,active,shelter_type,capacity,is_underground)
+                values(?,?,?,?,?,ST_SetSRID(ST_MakePoint(?,?),4326)::geography,?,?::jsonb,true,?,?,?)
+                on conflict(source_id,source_record_key) do update set name=excluded.name,address=excluded.address,
+                    point=excluded.point,collected_at=excluded.collected_at,additional_info=excluded.additional_info,
+                    active=true,shelter_type=excluded.shelter_type,capacity=excluded.capacity,is_underground=excluded.is_underground
+                """,canonicalId,source,canonicalKey,name,address,lon,lat,now,raw,type,capacity,underground);
         // Partial or empty snapshots never delete/deactivate existing facilities.
     }
-    private Double number(Object value){if(value==null||value.toString().isBlank())return null;try{double d=Double.parseDouble(value.toString());if(!Double.isFinite(d))throw new IllegalArgumentException();return d;}catch(Exception e){throw new IllegalArgumentException("Invalid coordinate");}}
+    private static String text(Map<String,Object> row,String... keys){
+        for(String key:keys){String value=Objects.toString(row.get(key),"");if(!value.isBlank())return value;}return null;
+    }
+    private Double number(Object value){if(value==null)return null;try{double d=Double.parseDouble(value.toString());return Double.isFinite(d)?d:null;}catch(NumberFormatException e){return null;}}
     private Object canonical(Object value){if(value instanceof Map<?,?> map){var sorted=new TreeMap<String,Object>();map.forEach((k,v)->sorted.put(k.toString(),canonical(v)));return sorted;}if(value instanceof List<?> list)return list.stream().map(this::canonical).toList();return value;}
 }

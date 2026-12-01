@@ -24,6 +24,11 @@ public record NearbyShelterResponse(GeoPoint baseLocation, int searchedRadiusKm,
     /**
      * @param distanceMeters 기준 위치에서 직선거리(m, 정수). 실제 이동거리는 API-ROUTE-001에서 제공
      */
-    public record Item(UUID shelterId, String name, String address, double latitude, double longitude, int distanceMeters) {
+    public record Item(UUID shelterId, String name, String address, double latitude, double longitude, int distanceMeters,
+                       com.disasterinfo.eodiisseo.shelter.entity.ShelterType shelterType, String organization,
+                       java.time.Instant updatedAt, Boolean underground) {
+        public Item(UUID shelterId, String name, String address, double latitude, double longitude, int distanceMeters) {
+            this(shelterId, name, address, latitude, longitude, distanceMeters, null, null, null, null);
+        }
     }
 }

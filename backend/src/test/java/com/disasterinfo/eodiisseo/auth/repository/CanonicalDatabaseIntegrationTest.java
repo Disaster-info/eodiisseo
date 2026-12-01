@@ -64,9 +64,9 @@ class CanonicalDatabaseIntegrationTest {
         // The original 39 tables remain; the approved additive ownership migration contributes exactly five.
         String tables=" from information_schema.tables where table_schema='public' and table_type='BASE TABLE' and table_name not in ('spatial_ref_sys','flyway_schema_history')";
         String ownership="('collection_contract','collection_target','collection_source_assignment','collection_target_lease','collection_run_resolution')";
-        assertEquals(45,db.count("select count(*)"+tables+" and table_name not in "+ownership));
+        assertEquals(46,db.count("select count(*)"+tables+" and table_name not in "+ownership));
         assertEquals(5,db.count("select count(*)"+tables+" and table_name in "+ownership));
-        assertEquals(50,db.count("select count(*)"+tables));
+        assertEquals(51,db.count("select count(*)"+tables));
         assertEquals(3,db.count("select count(*) from checklist_template where active=true"));
         assertNotNull(db.one("select postgis_full_version() as version").get("version"));
     }

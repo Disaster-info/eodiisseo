@@ -18,6 +18,12 @@ import java.util.UUID;
 public record NearbyShelterRequest(
         @DecimalMin("-90.0") @DecimalMax("90.0") Double latitude,
         @DecimalMin("-180.0") @DecimalMax("180.0") Double longitude,
-        UUID interestAreaId
+        UUID interestAreaId,
+        Purpose purpose
 ) {
+    public NearbyShelterRequest(Double latitude, Double longitude, UUID interestAreaId) {
+        this(latitude, longitude, interestAreaId, null);
+    }
+
+    public enum Purpose { EARTHQUAKE_IMMEDIATE, EARTHQUAKE_STAY, FLOOD, WILDFIRE, CIVIL_DEFENSE }
 }

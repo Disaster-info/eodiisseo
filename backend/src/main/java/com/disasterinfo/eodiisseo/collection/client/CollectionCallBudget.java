@@ -34,7 +34,7 @@ public class CollectionCallBudget {
     private void reserveCall(String scope,String operation,boolean priority) {
         var korea = ZonedDateTime.now(clock.withZone(ZoneId.of("Asia/Seoul")));
         int limit = env.getProperty("COLLECTION_"+scope+"_DAILY_LIMIT",Integer.class,
-                PublicCollectionClient.FOREST.equals(scope) ? 0 : 1000);
+                PublicCollectionClient.FOREST.equals(scope) ? 0 : PublicCollectionClient.KMA_HUB_REGION.equals(scope) ? 1 : 1000);
         if ("KMA".equals(scope) && java.util.Set.of("getWthrWrnMsg","getPwnCd").contains(operation)) {
             int reserved=env.getProperty("COLLECTION_KMA_BASIC_RESERVE",Integer.class,20);
             if(reserved<1)throw new IllegalArgumentException("Invalid KMA basic call reserve");

@@ -66,7 +66,8 @@ public class DisasterMessageReader {
                 """);
         Instant last = run == null ? null : OwnedDatabase.instant(run.get("finished_at"));
         String state = state(run, last);
-        return OwnedDatabase.object("messages", rows.stream().limit(size).map(this::message).toList(), "page", page,
+        var matcher = rows.isEmpty() ? null : new MessageRecipientAreas(db);
+        return OwnedDatabase.object("messages", rows.stream().limit(size).map(row->message(row,matcher)).toList(), "page", page,
                 "size", size, "hasNext", rows.size() > size, "fromDay", lower, "toDay", upper,
                 "collectionStatus", state, "lastRunFinishedAt", last, "coverage", "UNVERIFIED");
     }
@@ -77,20 +78,20 @@ public class DisasterMessageReader {
         if (!"SUCCESS".equals(status)) return status;
         long interval = run.get("collection_interval_minutes") instanceof Number n ? n.longValue() : 0;
         return interval > 0 && last != null && !last.isAfter(clock.instant())
-                && last.plus(Duration.ofMinutes(interval)).isAfter(clock.instant()) ? "RECENT_SUCCESS" : "STALE";
+                && last.plus(Duration.ofMinutes(interval)).plusSeconds(90).isAfter(clock.instant()) ? "RECENT_SUCCESS" : "STALE";
     }
 
     public Map<String,Object> detail(UUID id) {
         var row = db.one(READ + " and r.record_id=?", id);
         if (row == null) throw ApiProblem.missing("DISASTER_MESSAGE_NOT_FOUND");
-        return message(row);
+        return message(row,new MessageRecipientAreas(db));
     }
 
-    private Map<String,Object> message(Map<String,Object> row) {
+    private Map<String,Object> message(Map<String,Object> row, MessageRecipientAreas matcher) {
         var payload = json.readTree((String) row.get("payload"));
         return OwnedDatabase.object("messageId", row.get("record_id"), "announcementKey", row.get("source_record_key"),
                 "revision", row.get("revision_no"), "collectedAt", OwnedDatabase.instant(row.get("collected_at")),
                 "classification", "OFFICIAL_DISASTER_MESSAGE", "sourceUrl", SOURCE, "organization", row.get("name"),
-                "officialPayload", payload);
+                "officialPayload", payload, "recipientMapping", matcher.inspect(payload.path("RCPTN_RGN_NM").asText(null)));
     }
 }

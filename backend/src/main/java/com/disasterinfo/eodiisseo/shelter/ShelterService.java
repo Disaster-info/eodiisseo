@@ -49,6 +49,8 @@ public class ShelterService {
     private final ShelterRepository shelterRepository;
     private final ShelterSearchProperties radius;
     private final boolean refreshOnQuery;
+    @org.springframework.beans.factory.annotation.Value("${COLLECTION_WORKER_ENABLED:false}")
+    private boolean collectionWorkerEnabled;
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private com.disasterinfo.eodiisseo.shelter.repository.InterestAreaLocationRepository interestAreas;
 
@@ -74,7 +76,7 @@ public class ShelterService {
         }
         BusinessException refreshFailure = null;
         try {
-            if(refreshOnQuery)refresh(base);
+            if(refreshOnQuery&&!collectionWorkerEnabled)refresh(base);
         } catch (BusinessException e) {
             refreshFailure = e;
         }
@@ -87,7 +89,18 @@ public class ShelterService {
             }
             log.warn("Shelter refresh failed ({}); answering from stored shelters", refreshFailure.getErrorCode());
         }
-        return pickNearest(base, shelters);
+        return pickNearest(base, shelters.stream().filter(shelter -> fits(request.purpose(), shelter)).toList());
+    }
+
+    private static boolean fits(NearbyShelterRequest.Purpose purpose, Shelter shelter) {
+        if (purpose == null) return true;
+        return switch (purpose) {
+            case EARTHQUAKE_IMMEDIATE -> shelter.type() == ShelterType.EARTHQUAKE_OUTDOOR;
+            case EARTHQUAKE_STAY -> shelter.type() == ShelterType.EARTHQUAKE_TEMPORARY;
+            case FLOOD -> shelter.type() == ShelterType.TEMPORARY_HOUSING && Boolean.FALSE.equals(shelter.isUnderground());
+            case WILDFIRE -> shelter.type() == ShelterType.TEMPORARY_HOUSING;
+            case CIVIL_DEFENSE -> shelter.type() == ShelterType.CIVIL_DEFENSE;
+        };
     }
 
     public NearbyShelterResponse findNearby(UUID member,NearbyShelterRequest request) {
@@ -96,7 +109,7 @@ public class ShelterService {
             if(interestAreas==null)throw new com.disasterinfo.eodiisseo.auth.exception.ApiProblem(503,"AREA_LOCATION_UNAVAILABLE","관심지역 조회 연결이 필요합니다.");
             if(request.latitude()==null&&request.longitude()==null){
                 GeoPoint center=interestAreas.resolve(member,request.interestAreaId());
-                return findNearby(new NearbyShelterRequest(center.latitude(),center.longitude(),null));
+                return findNearby(new NearbyShelterRequest(center.latitude(),center.longitude(),null,request.purpose()));
             }
             interestAreas.verifyOwned(member,request.interestAreaId());
         }
@@ -183,7 +196,8 @@ public class ShelterService {
     NearbyShelterResponse pickNearest(GeoPoint base, List<Shelter> shelters) {
         List<NearbyShelterResponse.Item> sorted = shelters.stream()
                 .map(s -> new NearbyShelterResponse.Item(s.id(), s.name(), s.address(), s.latitude(), s.longitude(),
-                        (int) Math.round(GeoUtils.distanceKm(base.latitude(), base.longitude(), s.latitude(), s.longitude()) * 1000)))
+                        (int) Math.round(GeoUtils.distanceKm(base.latitude(), base.longitude(), s.latitude(), s.longitude()) * 1000),
+                        s.type(), s.organization(), s.updatedAt(), s.isUnderground()))
                 .sorted(Comparator.comparingInt(NearbyShelterResponse.Item::distanceMeters)
                         .thenComparing(i -> i.shelterId().toString()))
                 .toList();
