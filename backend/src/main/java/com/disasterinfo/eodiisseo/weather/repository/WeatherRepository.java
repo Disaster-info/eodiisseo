@@ -29,7 +29,12 @@ public class WeatherRepository {
     }
 
     public Map<String,Object> findLatestObservation(UUID source, int gridX, int gridY) {
-        return db.one("select * from weather_observation where source_id=? and grid_x=? and grid_y=? order by observed_at desc limit 1",source,gridX,gridY);
+        return db.one("""
+                select *, source_payload->>'skySelectionVersion' as sky_selection_version,
+                          source_payload->>'skyIssuedAt' as sky_issued_at
+                from weather_observation where source_id=? and grid_x=? and grid_y=?
+                order by observed_at desc limit 1
+                """,source,gridX,gridY);
     }
 
     public boolean tableExists(String table) { return db.tableExists(table); }

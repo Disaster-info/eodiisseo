@@ -22,6 +22,13 @@
 - `GET /api/v1/disasters/disaster-messages`와 `GET /api/v1/disasters/disaster-messages/{id}`에서 기존 목록·상세 계약을 사용한다. 추가 `recipientMapping`은 표시용이다. `routingVerified=false`인 배정 정보로 실제 영향권이나 푸시 수신자를 확정하지 않는다.
 - 기존 `GET/PATCH /api/v1/members/me/ai-consent`를 사용한다. PATCH 본문 예시는 `{"consented":true}`이며 철회에는 `false`를 보낸다. `POST /api/v1/ai/guidance`는 서버가 반환한 `conversationId`가 있는 경우에만 다음 요청에 이를 전달할 수 있다.
 
+## 홈 화면 사건 조회, 공식 발표 및 안심그룹
+
+- `GET /api/v1/disasters?status=OCCURRED&page=0&size=100`과 `status=ONGOING`은 검증된 **사건** 목록이다. 한 요청이 실패해도 다른 요청이나 공식 발표의 성공 결과는 각 영역에 표시할 수 있다. HTTP 503, 수집 오류 또는 미검증 범위에서는 전국 경보·주의보 없음 문구를 표시하지 않는다.
+- `GET /api/v1/dashboard`의 `officialFeeds.weatherWarnings`와 `officialFeeds.disasterMessages`에는 각각 기상특보 발표와 재난문자가 들어간다. 상세한 별도 목록은 `GET /api/v1/disasters/official-notices?source=KMA_WARNING`과 기존 재난문자 API를 사용한다. 지진 발표는 같은 경로의 `source=KMA_EARTHQUAKE`를 사용한다. 각 영역의 `dataStatus`와 자료 범위를 함께 표시한다. 특보의 발표·변경·해제, 재난문자 수신지역, 산불 위험예보를 실제 피해 사건 또는 영향지역으로 표시하지 않는다.
+- 안심그룹의 기존 `members/disaster-status` 응답은 `status`와 `locationStatus`를 유지한다. 추가 `impactReason`은 위치 미제공·미공유(`LOCATION_NOT_AVAILABLE`), 위치 오래됨(`LOCATION_STALE`), 수집 미시작·실패·불완전·오래됨(`COLLECTION_NOT_STARTED`, `COLLECTION_FAILED`, `COLLECTION_INCOMPLETE`, `COLLECTION_STALE`), 공식 영향지역 미확보(`OFFICIAL_IMPACT_AREA_UNAVAILABLE`), 판정 범위 미검증(`IMPACT_COVERAGE_UNVERIFIED`)을 구분한다. `INSIDE_AFFECTED_AREA`일 때 사유는 null이다. 범위 완전성이 검증되기 전에는 밖 판정을 내리지 않는다. 밖 판정을 향후 지원하더라도 특정 판정 범위에만 해당한다.
+- 날씨의 `observedAt`은 기온·강수 실황의 기준 시각이다. `skyIssuedAt`은 적용된 초단기예보 발표 시각이며, `skyValidAt`은 하늘 상태의 유효시각이다. 유효한 SKY가 없을 때 두 필드는 null이며, `weatherCode=UNKNOWN`을 맑음으로 표시하지 않는다. 기존 `weatherCode`, `weatherText`, `temperature`, `stale` 계약은 동일하다.
+
 ## Android FCM 설정 및 검증 절차
 
 1. Firebase 프로젝트에 운영 Android 패키지명으로 앱을 등록한다. Android 빌드에 해당 프로젝트의 `google-services.json`을 연결하고, 사용 중인 알림 SDK 설정을 적용해 네이티브 앱을 빌드한다. 앱에 Firebase 서버 서비스 계정 파일을 포함하지 않는다.

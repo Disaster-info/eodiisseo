@@ -94,7 +94,34 @@ public class GroupRepository {
     }
 
     public List<Map<String,Object>> findImpactCoverage(Object longitude, Object latitude, UUID disaster) {
-        return db.rows("select da.basis,a.boundary is not null as known,case when a.boundary is null then null else ST_Covers(a.boundary,ST_SetSRID(ST_MakePoint(?,?),4326)) end as included from disaster_area da left join admin_area a using(area_code) where da.disaster_id=? and da.area_role='IMPACT' and da.basis=case when exists(select 1 from disaster_area official where official.disaster_id=da.disaster_id and official.area_role='IMPACT' and official.basis='OFFICIAL') then 'OFFICIAL' else 'SOURCE_ADDRESS' end",longitude,latitude,disaster);
+        return findImpactCoverage(longitude,latitude,disaster,false);
+    }
+
+    public List<Map<String,Object>> findOfficialImpactCoverage(Object longitude, Object latitude, UUID disaster) {
+        return findImpactCoverage(longitude,latitude,disaster,true);
+    }
+
+    private List<Map<String,Object>> findImpactCoverage(Object longitude, Object latitude, UUID disaster, boolean officialOnly) {
+        return db.rows("""
+                select da.basis,a.boundary is not null as known,
+                       ST_Covers(a.boundary,ST_SetSRID(ST_MakePoint(?,?),4326)) as included
+                from disaster_area da left join admin_area a on a.area_code=da.area_code and (not ? or a.active)
+                where da.disaster_id=? and da.area_role='IMPACT'
+                  and da.basis=case when ? or exists(
+                      select 1 from disaster_area official where official.disaster_id=da.disaster_id
+                      and official.area_role='IMPACT' and official.basis='OFFICIAL'
+                  ) then 'OFFICIAL' else 'SOURCE_ADDRESS' end
+                """,longitude,latitude,officialOnly,disaster,officialOnly);
+    }
+
+    public List<Map<String,Object>> latestImpactCollectionRuns() {
+        return db.rows("""
+                select r.status,r.finished_at,s.collection_interval_minutes
+                from data_source s left join lateral (
+                    select status,finished_at from collection_run where source_id=s.source_id and mode='LIVE'
+                    order by started_at desc,run_id desc limit 1
+                ) r on true where s.active and s.source_kind='DISASTER'
+                """);
     }
 
     public Map<String,Object> lockGroup(UUID group) {

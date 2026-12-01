@@ -36,12 +36,29 @@ class WeatherServiceTest {
     @Test void providerFailureReturnsOnlyFreshEnoughPersistedObservationAndMarksItStale() {
         var source=UUID.randomUUID();when(db.tableExists("data_source")).thenReturn(true);
         when(db.one(startsWith("select source_id"),eq("WEATHER_API"))).thenReturn(object("source_id",source));
-        when(db.one(startsWith("select * from weather_observation"),eq(source),any(),any())).thenReturn(object("temperature_c",new BigDecimal("20.0"),"condition_code","UNKNOWN","condition_basis","UNKNOWN","observed_at",now.minusSeconds(10799),"collected_at",now.minusSeconds(1000),"sky_valid_at",null));
+        when(db.one(contains("from weather_observation"),eq(source),any(),any())).thenReturn(object("temperature_c",new BigDecimal("20.0"),"condition_code","UNKNOWN","condition_basis","UNKNOWN","observed_at",now.minusSeconds(10799),"collected_at",now.minusSeconds(1000),"sky_valid_at",null));
         when(provider.current(any(),eq(now))).thenThrow(new ApiProblem(502,"DOWN","provider down"));
         var service=new WeatherService(new WeatherRepository(db),provider,Clock.fixed(now,ZoneOffset.UTC),new ObjectMapper(),600,7200,10800,"WEATHER_API");
         assertEquals(true,service.current(UUID.randomUUID(),37.5665,126.9780,null).get("stale"));
-        when(db.one(startsWith("select * from weather_observation"),eq(source),any(),any())).thenReturn(object("temperature_c",new BigDecimal("20.0"),"condition_code","UNKNOWN","condition_basis","UNKNOWN","observed_at",now.minusSeconds(10800),"collected_at",now.minusSeconds(1000),"sky_valid_at",null));
+        when(db.one(contains("from weather_observation"),eq(source),any(),any())).thenReturn(object("temperature_c",new BigDecimal("20.0"),"condition_code","UNKNOWN","condition_basis","UNKNOWN","observed_at",now.minusSeconds(10800),"collected_at",now.minusSeconds(1000),"sky_valid_at",null));
         assertEquals(502,assertThrows(ApiProblem.class,()->service.current(UUID.randomUUID(),37.5665,126.9780,null)).status());
+    }
+    @Test void freshLegacyUnknownIsRefreshedWithoutDeletingObservations() {
+        var source=UUID.randomUUID();
+        var repository=mock(WeatherRepository.class);
+        when(repository.tableExists("data_source")).thenReturn(true);
+        when(repository.findActiveWeatherSource("WEATHER_API")).thenReturn(object("source_id",source));
+        var previous=object("temperature_c",new BigDecimal("20"),"condition_code","UNKNOWN","condition_basis","UNKNOWN",
+                "observed_at",now.minusSeconds(3600),"collected_at",now.minusSeconds(5),"sky_valid_at",null);
+        when(repository.findLatestObservation(eq(source),anyInt(),anyInt())).thenReturn(previous);
+        var issue=now.minusSeconds(1800).toString();
+        when(provider.current(any(),eq(now))).thenReturn(new com.disasterinfo.eodiisseo.weather.dto.WeatherObservation(
+                new BigDecimal("20"),"SUNNY","FORECAST",now.minusSeconds(3600),now,now,Map.of("skyIssuedAt",issue)));
+        var service=new WeatherService(repository,provider,Clock.fixed(now,ZoneOffset.UTC),new ObjectMapper(),600,7200,10800,"WEATHER_API");
+        var result=service.currentCoordinates(37.5665,126.9780);
+        assertEquals("SUNNY",result.get("weatherCode"));
+        assertEquals(issue,result.get("skyIssuedAt"));
+        verify(repository).saveObservation(any(),eq(source),any(),eq("SUNNY"),any(),eq(now),anyInt(),anyInt(),eq("FORECAST"),eq(now),contains("skyIssuedAt"));
     }
 
     @Test @Timeout(15) void concurrentColdCacheRequestStopsWaitingWithoutStartingAnotherProviderCall() throws Exception {

@@ -74,7 +74,8 @@ public class WeatherService {
         } } finally { lock.unlock(); } }
         return object("location",object("name",name,"latitude",latitude,"longitude",longitude),"temperature",observation.temperature(),
             "weatherCode",observation.code(),"weatherText",weatherText(observation.code()),"observedAt",observation.observedAt(),"collectedAt",observation.collectedAt(),
-            "conditionBasis",observation.basis(),"skyValidAt",observation.skyValidAt(),"stale",failed||!observation.observedAt().plusSeconds(staleSeconds).isAfter(now),"guidance",guidance(observation.code()));
+            "conditionBasis",observation.basis(),"skyValidAt",observation.skyValidAt(),"skyIssuedAt",observation.sourcePayload().get("skyIssuedAt"),
+            "stale",failed||!observation.observedAt().plusSeconds(staleSeconds).isAfter(now),"guidance",guidance(observation.code()));
     }
     private boolean awaitRefresh(ReentrantLock lock) {
         try {
@@ -86,11 +87,17 @@ public class WeatherService {
     }
     private boolean fresh(WeatherObservation previous,Instant now) {
         return previous!=null && previous.collectedAt().plusSeconds(cacheSeconds).isAfter(now) && previous.observedAt().plusSeconds(staleSeconds).isAfter(now)
+            && (!"UNKNOWN".equals(previous.code()) || "2".equals(previous.sourcePayload().get("skySelectionVersion")))
             && (!"FORECAST".equals(previous.basis()) || previous.skyValidAt()!=null && previous.skyValidAt().plusSeconds(3600).isAfter(now));
     }
     private WeatherObservation latest(UUID source,KmaGrid grid) {
         var row=repository.findLatestObservation(source,grid.x(),grid.y());
-        return row==null?null:new WeatherObservation((BigDecimal)row.get("temperature_c"),(String)row.get("condition_code"),(String)row.get("condition_basis"),instant(row.get("observed_at")),instant(row.get("collected_at")),instant(row.get("sky_valid_at")),Map.of());
+        if (row==null) return null;
+        var metadata=new HashMap<String,String>();
+        if (row.get("sky_selection_version") instanceof String version) metadata.put("skySelectionVersion",version);
+        if (row.get("sky_issued_at") instanceof String issued) metadata.put("skyIssuedAt",issued);
+        return new WeatherObservation((BigDecimal)row.get("temperature_c"),(String)row.get("condition_code"),(String)row.get("condition_basis"),
+                instant(row.get("observed_at")),instant(row.get("collected_at")),instant(row.get("sky_valid_at")),Map.copyOf(metadata));
     }
     public static void validateInput(Double latitude,Double longitude,UUID interestArea) {
         boolean coordinate=latitude!=null || longitude!=null;

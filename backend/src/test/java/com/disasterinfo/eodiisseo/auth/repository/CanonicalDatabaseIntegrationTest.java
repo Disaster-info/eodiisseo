@@ -118,6 +118,13 @@ class CanonicalDatabaseIntegrationTest {
         db.update("update group_member set location_sharing_enabled=true where member_id=?",actor);
         var members=(List<Map<String,Object>>)tx.execute(s->service.impacts(actor,(UUID)group.get("groupId"))).get("members");
         assertEquals("INSIDE_AFFECTED_AREA",members.getFirst().get("status"));
+        db.update("update disaster_area set basis='SOURCE_ADDRESS' where disaster_area_id=?",relation);
+        members=(List<Map<String,Object>>)service.impacts(actor,(UUID)group.get("groupId")).get("members");
+        assertEquals("AFFECTED_AREA_UNKNOWN",members.getFirst().get("status"));
+        assertEquals("COLLECTION_NOT_STARTED",members.getFirst().get("impactReason"));
+        db.update("update member_location set updated_at=? where member_id=?",now.minusSeconds(301),actor);
+        members=(List<Map<String,Object>>)service.impacts(actor,(UUID)group.get("groupId")).get("members");
+        assertEquals("LOCATION_STALE",members.getFirst().get("impactReason"));
         db.update("update member_location_consent set consented=false where member_id=?",actor);
         members=(List<Map<String,Object>>)service.locations(actor,(UUID)group.get("groupId")).get("members");
         assertNull(members.getFirst().get("latitude"));assertNull(members.getFirst().get("longitude"));

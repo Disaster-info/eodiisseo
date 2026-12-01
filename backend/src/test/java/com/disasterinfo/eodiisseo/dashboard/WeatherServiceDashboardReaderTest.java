@@ -57,6 +57,7 @@ class WeatherServiceDashboardReaderTest {
         observation.put("temperature_c", new BigDecimal("19.20"));
         observation.put("condition_code", "UNKNOWN");
         observation.put("condition_basis", "UNKNOWN");
+        observation.put("sky_selection_version", "2");
         observation.put("observed_at", NOW.minusSeconds(300));
         observation.put("collected_at", NOW.minusSeconds(10));
         observation.put("sky_valid_at", null);

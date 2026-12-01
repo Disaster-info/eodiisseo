@@ -101,19 +101,38 @@ public class GroupService {
         var members=(List<Map<String,Object>>)locations(actor,group).get("members");var results=new ArrayList<Map<String,Object>>();var now=clock.instant();
         if(!repository.tableExists("disaster") || !repository.tableExists("disaster_area") || !repository.tableExists("admin_area")) throw new ApiProblem(503,"GIS_DEPENDENCY_NOT_READY","공통 GIS 스키마 연결이 필요합니다.");
         var disasters=repository.listActiveOfficialDisasters();
+        var runs=repository.tableExists("collection_run")?repository.latestImpactCollectionRuns():List.<Map<String,Object>>of();
         for(var m:members) {
             var affected=new ArrayList<Map<String,Object>>();
+            boolean knownArea=false;
             if("AVAILABLE".equals(m.get("locationStatus"))) for(var disaster:disasters) {
-                var areas=repository.findImpactCoverage(m.get("longitude"),m.get("latitude"),(UUID)disaster.get("disaster_id"));
+                var areas=repository.findOfficialImpactCoverage(m.get("longitude"),m.get("latitude"),(UUID)disaster.get("disaster_id"));
+                knownArea|=areas.stream().anyMatch(a->Boolean.TRUE.equals(a.get("known")));
                 var included=areas.stream().filter(a->Boolean.TRUE.equals(a.get("included"))).findFirst();
                 if(included.isPresent()) affected.add(object("disasterId",disaster.get("disaster_id"),"basis",included.get().get("basis")));
             }
             // This feed cannot prove complete all-hazard coverage for a negative result.
             String state=!"AVAILABLE".equals(m.get("locationStatus"))?"LOCATION_UNAVAILABLE"
                     :!affected.isEmpty()?"INSIDE_AFFECTED_AREA":"AFFECTED_AREA_UNKNOWN";
-            results.add(object("memberId",m.get("memberId"),"name",m.get("name"),"status",state,"locationStatus",m.get("locationStatus"),"locationUpdatedAt",m.get("updatedAt"),"evaluatedAt",now,"affectedDisasters",affected));
+            String reason=switch(state){
+                case "LOCATION_UNAVAILABLE" -> "STALE".equals(m.get("locationStatus"))?"LOCATION_STALE":"LOCATION_NOT_AVAILABLE";
+                case "INSIDE_AFFECTED_AREA" -> null;
+                default -> impactLimitation(runs,knownArea,!disasters.isEmpty(),now);
+            };
+            results.add(object("memberId",m.get("memberId"),"name",m.get("name"),"status",state,"impactReason",reason,
+                    "locationStatus",m.get("locationStatus"),"locationUpdatedAt",m.get("updatedAt"),"evaluatedAt",now,"affectedDisasters",affected));
         }
         return object("members",results);
+    }
+    private static String impactLimitation(List<Map<String,Object>> runs,boolean knownArea,boolean hasIncidents,Instant now){
+        if(runs.stream().noneMatch(r->r.get("status")!=null))return "COLLECTION_NOT_STARTED";
+        if(runs.stream().filter(r->r.get("status")!=null).allMatch(r->"FAILED".equals(r.get("status"))))return "COLLECTION_FAILED";
+        if(runs.stream().anyMatch(r->!"SUCCESS".equals(r.get("status"))))return "COLLECTION_INCOMPLETE";
+        if(runs.stream().anyMatch(r-> !(r.get("collection_interval_minutes") instanceof Number interval)
+                || instant(r.get("finished_at"))==null
+                || !instant(r.get("finished_at")).plusSeconds(2L*60*interval.longValue()).isAfter(now)))return "COLLECTION_STALE";
+        if(hasIncidents&&!knownArea)return "OFFICIAL_IMPACT_AREA_UNAVAILABLE";
+        return "IMPACT_COVERAGE_UNVERIFIED";
     }
     private void mutate(UUID actor,UUID group) { repository.lockMembershipChanges();repository.lockMember(actor);if(repository.lockGroup(group)==null) throw ApiProblem.missing("GROUP_NOT_FOUND"); }
     private Map<String,Object> membership(UUID member,UUID group) {

@@ -239,6 +239,12 @@ class OwnedRuntimeSeparationIntegrationTest {
             assertThat(http(member,"GET",scoped,null).body()).contains("DISASTER_COLLECTION_FAILED");
             sql.update("update collection_run set status='SUCCESS' where run_id=?", run);
             assertThat(http(member,"GET",scoped,null).body()).contains("DISASTER_COVERAGE_UNVERIFIED");
+            sql.update("insert into collection_notice_window values(?,?,?)",run,
+                    java.sql.Date.valueOf(today.toLocalDate().minusDays(1)),today);
+            assertThat(http(member,"GET","/api/v1/disasters/official-notices?source=KMA_EARTHQUAKE",null).statusCode()).isEqualTo(200);
+            assertThat(http(member,"GET","/api/v1/disasters?status=OCCURRED&page=0&size=100",null).statusCode()).isEqualTo(503);
+            assertThat(http(member,"GET","/api/v1/disasters?status=ONGOING&page=0&size=100",null).statusCode()).isEqualTo(503);
+            assertThat(http(member,"GET",scoped,null).body()).contains("DISASTER_COVERAGE_UNVERIFIED");
             sql.update("insert into owned_collection_cursor(source_id,completed_through) values (?,?)",SOURCE,today);
             try {
                 sql.update("insert into owned_collection_coverage(run_id,source_id,from_day,to_day) values (?,?,?,?)",
@@ -250,6 +256,7 @@ class OwnedRuntimeSeparationIntegrationTest {
                 sql.update("delete from owned_collection_cursor where source_id=?",SOURCE);
             }
         } finally {
+            sql.update("delete from collection_notice_window where run_id=?",run);
             sql.update("delete from collection_run where run_id=?",run);
         }
 
