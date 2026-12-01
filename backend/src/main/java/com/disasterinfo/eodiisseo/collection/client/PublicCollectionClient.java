@@ -74,10 +74,17 @@ public class PublicCollectionClient implements CollectionClient {
         endpoints.forEach((key,endpoint)->{
             boolean defaultEnabled=!shelterSource(key) && !Set.of(FOREST,KMA_HUB_REGION).contains(key);
             if(!endpoint.key().isBlank() && env.getProperty("COLLECTION_"+key+"_ENABLED",Boolean.class,defaultEnabled)
+                    && (!shelterSource(key) || shelterBudgetConfigured(key,endpoint))
                     && (!FOREST.equals(key) || !forestRegions().isEmpty()
                         && env.getProperty("COLLECTION_FOREST_WILDFIRE_RISK_DAILY_LIMIT",Integer.class,0)>0)) result.add(key);
         });
         return Set.copyOf(result);
+    }
+    private boolean shelterBudgetConfigured(String source, Endpoint endpoint) {
+        if (env.getProperty("COLLECTION_"+source+"_DAILY_LIMIT",Integer.class,0) <= 0) return false;
+        if (!"SAFETYDATA".equals(quotaScope(source,endpoint))) return true;
+        int reserve = env.getProperty("COLLECTION_SAFETYDATA_MESSAGE_RESERVE",Integer.class,0);
+        return reserve > 0 && env.getProperty("COLLECTION_SAFETYDATA_DAILY_LIMIT",Integer.class,0) > reserve;
     }
     private List<String> forestRegions() {
         String configured=env.getProperty("COLLECTION_FOREST_REGION_CODES","").strip();
@@ -139,8 +146,11 @@ public class PublicCollectionClient implements CollectionClient {
         String start=from.format(DateTimeFormatter.BASIC_ISO_DATE);
         boolean civil="CIVIL_SHELTER".equals(source);
         int pageSize=shelterSource(source)?env.getProperty("COLLECTION_"+source+"_PAGE_SIZE",Integer.class,100):100;
-        if(pageSize<1||pageSize>1000)throw invalid();
+        if(pageSize<1||pageSize>(civil?100:1000))throw invalid();
+        var quotaDay = LocalDate.now(clock.withZone(ZoneId.of("Asia/Seoul")));
         for(int page=1;page<=1000;page++){
+            if (shelterSource(source) && !quotaDay.equals(LocalDate.now(clock.withZone(ZoneId.of("Asia/Seoul")))))
+                throw new ApiProblem(503,"COLLECTION_DAILY_QUOTA_EXHAUSTED","Shelter snapshot crossed the daily budget window.");
             heartbeat.run();final int currentPage=page;String raw;
             if(budget!=null) {
                 if(priority) budget.reservePriorityDetail(quotaScope(source,endpoint),source);
@@ -168,6 +178,11 @@ public class PublicCollectionClient implements CollectionClient {
             if(!total.isIntegralNumber()&&!total.isTextual())throw invalid();
             int count;try{count=Integer.parseInt(total.asText());}catch(Exception e){throw invalid();}
             if(count<0)throw invalid();
+            if (page == 1 && shelterSource(source) && count > 0) {
+                long pages = (count + (long)pageSize - 1) / pageSize;
+                if (pages > 1000) throw invalid();
+                if (budget != null) budget.checkShelterSnapshot(quotaScope(source,endpoint),source,pages);
+            }
             if(expected!=null&&expected!=count)throw new ApiProblem(502,"COLLECTION_SNAPSHOT_CHANGED","페이지 수집 중 제공처 자료 건수가 변경되었습니다.");expected=count;
             var items=endpoint.safety()?envelope.path("body"):body.path("items").path("item");
             if(civil && items.isMissingNode())items=body.path("items");

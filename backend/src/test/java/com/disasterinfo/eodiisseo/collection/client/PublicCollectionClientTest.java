@@ -29,6 +29,33 @@ class PublicCollectionClientTest {
         assertEquals(502,assertThrows(ApiProblem.class,()->client.fetch("SAFETYDATA_DISASTER_MESSAGE",()->{})).status());server.verify();
     }
 
+    @Test void shelterActivationRequiresAnExplicitBudgetAndSharedMessageReserve(){
+        String source="SAFETYDATA_VICTIM_HOUSING";
+        var env=new MockEnvironment().withProperty("SAFETYDATA_VICTIM_HOUSING_KEY","fixture")
+                .withProperty("COLLECTION_"+source+"_ENABLED","true");
+        var configured=new PublicCollectionClient(env,json,Clock.systemUTC());
+        assertFalse(configured.configuredSources().contains(source));
+        env.setProperty("COLLECTION_"+source+"_DAILY_LIMIT","170");
+        assertTrue(configured.configuredSources().contains(source));
+        env.setProperty("COLLECTION_SAFETYDATA_SHARED_QUOTA","true");
+        env.setProperty("COLLECTION_SAFETYDATA_DAILY_LIMIT","220");
+        assertFalse(configured.configuredSources().contains(source));
+        env.setProperty("COLLECTION_SAFETYDATA_MESSAGE_RESERVE","50");
+        assertTrue(configured.configuredSources().contains(source));
+    }
+
+    @Test void civilPageSizeAbovePublishedMaximumFailsBeforeHttp(){
+        String source="CIVIL_SHELTER";
+        var env=new MockEnvironment().withProperty("CIVIL_SHELTER_SERVICE_KEY","fixture")
+                .withProperty("COLLECTION_"+source+"_ENABLED","true")
+                .withProperty("COLLECTION_"+source+"_DAILY_LIMIT","190")
+                .withProperty("COLLECTION_"+source+"_PAGE_SIZE","101");
+        var configured=new PublicCollectionClient(env,json,Clock.systemUTC());
+        var calls=new AtomicInteger();
+        assertThrows(ApiProblem.class,()->configured.fetch(source,calls::incrementAndGet));
+        assertEquals(0,calls.get());
+    }
+
     @Test void parsesWarningRegionNamesWithoutSplittingTheirInternalSpaces() {
         var raw=("# REG_ID TM_ST TM_ED REG_SP REG_UP REG_KO REG_NAME\n"
                 +"L1010000 200507010000 210012310000 00000002 L1000000 경기도 북부   경기도 북부 지역\n")

@@ -19,16 +19,22 @@ import java.util.UUID;
  * @param searchedRadiusKm 결과를 찾은 반경 (없으면 최대 반경)
  * @param shelters         거리 오름차순, 같은 거리면 shelterId 순
  */
-public record NearbyShelterResponse(GeoPoint baseLocation, int searchedRadiusKm, List<Item> shelters) {
+public record NearbyShelterResponse(GeoPoint baseLocation, int searchedRadiusKm, List<Item> shelters,
+                                   RecommendationLimit recommendationLimit) {
+    public NearbyShelterResponse(GeoPoint baseLocation, int searchedRadiusKm, List<Item> shelters) {
+        this(baseLocation, searchedRadiusKm, shelters, null);
+    }
+
+    public record RecommendationLimit(boolean hasUnverifiedFacilities, String reason) {}
 
     /**
      * @param distanceMeters 기준 위치에서 직선거리(m, 정수). 실제 이동거리는 API-ROUTE-001에서 제공
      */
     public record Item(UUID shelterId, String name, String address, double latitude, double longitude, int distanceMeters,
                        com.disasterinfo.eodiisseo.shelter.entity.ShelterType shelterType, String organization,
-                       java.time.Instant updatedAt, Boolean underground) {
+                       java.time.Instant updatedAt, Boolean underground, java.time.Instant collectedAt) {
         public Item(UUID shelterId, String name, String address, double latitude, double longitude, int distanceMeters) {
-            this(shelterId, name, address, latitude, longitude, distanceMeters, null, null, null, null);
+            this(shelterId, name, address, latitude, longitude, distanceMeters, null, null, null, null, null);
         }
     }
 }

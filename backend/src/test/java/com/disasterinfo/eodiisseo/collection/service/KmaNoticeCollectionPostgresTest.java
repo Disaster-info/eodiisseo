@@ -130,20 +130,136 @@ class KmaNoticeCollectionPostgresTest {
     @Test void allShelterProvidersKeepDistinctIdsAndRejectUnconfirmedCivilOperation() {
         var writer=new CollectionRecordWriter(db,json,mock(VerifiedIncidentService.class));
         var now=Instant.parse("2026-12-01T06:00:00Z");
-        var record=new CollectedRecord("11110:7",Map.of("VT_ACMDFCLTY_NM","SYNTHETIC shelter","LA","37.5","LO","127.0","USE_SE_CD","1"));
+        var record=new CollectedRecord("11110:7",Map.of("VT_ACMDFCLTY_NM","SYNTHETIC shelter","LA","37.5","LO","127.0",
+                "USE_SE_CD","1","LAST_MODF_DT","2023-05-02 14:09:26.000"));
         for(String name:List.of("SAFETYDATA_EARTHQUAKE_SHELTER","SAFETYDATA_EARTHQUAKE_HOUSING","SAFETYDATA_VICTIM_HOUSING")) {
             UUID id=(UUID)db.one("select source_id from data_source where endpoint_key=?",name).get("source_id");
             writer.save(id,name,List.of(record),now);
         }
         UUID civil=(UUID)db.one("select source_id from data_source where endpoint_key='CIVIL_SHELTER'").get("source_id");
         var civilPayload=Map.<String,Object>of("FCLT_NM","SYNTHETIC civil","LAT_EPSG4326",37.5,
-                "LOT_EPST4326",127.0,"FCLTLOC_GRND_UDGD","지하","OPER_STTS","사용중","RMV_YMD","");
+                "LOT_EPST4326",127.0,"FCLTLOC_GRND_UDGD","지하","OPER_STTS","사용중","RMV_YMD","",
+                "LAST_MDFCN_PNT","20261201140000","DAT_UPDT_PNT","20261202140000");
         writer.save(civil,"CIVIL_SHELTER",List.of(new CollectedRecord(record.key(),civilPayload)),now);
         assertEquals(4,db.count("select count(distinct shelter_id) from shelter where active"));
         assertEquals(4,db.count("select count(distinct shelter_type) from shelter where active"));
         assertEquals(1,db.count("select count(*) from shelter where shelter_type='CIVIL_DEFENSE' and is_underground"));
         UUID original=com.disasterinfo.eodiisseo.common.util.UuidV5.of("SAFETYDATA:DSSP-IF-10943:"+record.key());
         assertEquals(1,db.count("select count(*) from shelter where shelter_id=?",original));
+        assertEquals(Instant.parse("2023-05-02T05:09:26Z"),OwnedDatabase.instant(db.one("""
+                select source_updated_at from shelter where shelter_type='EARTHQUAKE_TEMPORARY'
+                """).get("source_updated_at")));
+        assertEquals(Instant.parse("2026-12-01T05:00:00Z"),
+                OwnedDatabase.instant(db.one("select source_updated_at from shelter where source_id=?",civil).get("source_updated_at")));
+        assertEquals(2,db.count("select count(*) from shelter where source_updated_at is null"));
+        var unknown=new HashMap<>(civilPayload);
+        unknown.put("OPER_STTS","UNRECOGNIZED");
+        writer.save(civil,"CIVIL_SHELTER",List.of(new CollectedRecord(record.key(),unknown)),now.plusSeconds(1));
+        assertEquals(0,db.count("select count(*) from shelter where source_id=? and active",civil));
+    }
+
+    @Test void victimHousingWithoutUndergroundFieldIsVisibleAsFloodLimitationOnly() {
+        String endpoint="SAFETYDATA_VICTIM_HOUSING";
+        UUID source=(UUID)db.one("select source_id from data_source where endpoint_key=?",endpoint).get("source_id");
+        UUID outdoor=(UUID)db.one("select source_id from data_source where endpoint_key='SAFETYDATA_EARTHQUAKE_SHELTER'").get("source_id");
+        var writer=new CollectionRecordWriter(db,json,mock(VerifiedIncidentService.class));
+        var tx=new org.springframework.transaction.support.TransactionTemplate(manager);
+        Instant now=Instant.parse("2026-12-01T06:00:00Z");
+        var victim=Map.<String,Object>of("ACMDFCLTY_SN",7,"ARCD","11110","LO",127.0,"LA",37.5,
+                "VT_ACMDFCLTY_NM","시험 임시주거시설","DTL_ADRES","시험 주소","VT_ACMD_PSBL_NMPR",30);
+        var outdoorRecord=new HashMap<>(victim);
+        outdoorRecord.put("USE_SE_CD","1");
+        tx.executeWithoutResult(status->{
+            writer.save(source,endpoint,List.of(new CollectedRecord("11110:7",victim)),now);
+            writer.save(outdoor,"SAFETYDATA_EARTHQUAKE_SHELTER",List.of(new CollectedRecord("11110:8",outdoorRecord)),now);
+        });
+        var repository=new com.disasterinfo.eodiisseo.shelter.repository.JdbcShelterRepository(new JdbcTemplate(manager.getDataSource()));
+        var shelters=new com.disasterinfo.eodiisseo.shelter.ShelterService(mock(com.disasterinfo.eodiisseo.integration.safetydata.SafetydataClient.class),
+                repository,new com.disasterinfo.eodiisseo.shelter.ShelterSearchProperties(1,1,5));
+        var flood=shelters.findNearby(new com.disasterinfo.eodiisseo.shelter.dto.NearbyShelterRequest(37.5,127.0,null,
+                com.disasterinfo.eodiisseo.shelter.dto.NearbyShelterRequest.Purpose.FLOOD));
+        assertTrue(flood.shelters().isEmpty());
+        assertTrue(flood.recommendationLimit().hasUnverifiedFacilities());
+        assertEquals("UNDERGROUND_STATUS_UNVERIFIED",flood.recommendationLimit().reason());
+        var legacy=shelters.findNearby(new com.disasterinfo.eodiisseo.shelter.dto.NearbyShelterRequest(37.5,127.0,null));
+        assertEquals(1,legacy.shelters().size());
+        assertEquals("EARTHQUAKE_OUTDOOR",legacy.shelters().getFirst().shelterType().name());
+        assertEquals(now,legacy.shelters().getFirst().collectedAt());
+
+        var invalid=new HashMap<>(victim);
+        invalid.put("LA","invalid");
+        tx.executeWithoutResult(status->writer.save(source,endpoint,List.of(new CollectedRecord("11110:7",invalid)),now.plusSeconds(1)));
+        assertTrue(repository.findWithin(37.5,127,100).stream().noneMatch(s->s.type().name().equals("TEMPORARY_HOUSING")));
+        assertEquals(2,db.count("""
+                select count(*) from collection_raw_revision join collection_raw_record using(record_id)
+                where source_id=?
+                """,source));
+    }
+
+    @Test void sharedShelterBudgetKeepsMessageCapacityAndStopsOversizeSnapshot() {
+        String shelter="SAFETYDATA_VICTIM_HOUSING", message="SAFETYDATA_DISASTER_MESSAGE";
+        var env=new MockEnvironment().withProperty("COLLECTION_SAFETYDATA_DAILY_LIMIT","6")
+                .withProperty("COLLECTION_SAFETYDATA_MESSAGE_RESERVE","3")
+                .withProperty("COLLECTION_"+shelter+"_DAILY_LIMIT","3");
+        var day=Instant.parse("2026-12-01T00:00:00Z");
+        var budget=new CollectionCallBudget(db,Clock.fixed(day,ZoneOffset.UTC),env);
+        budget.reserve("SAFETYDATA",shelter);
+        assertEquals("COLLECTION_SHELTER_SNAPSHOT_EXCEEDS_DAILY_LIMIT",
+                assertThrows(ApiProblem.class,()->budget.checkShelterSnapshot("SAFETYDATA",shelter,4)).code());
+        assertEquals(1,db.count("select calls from collection_public_call_usage where quota_scope='SAFETYDATA'"));
+        budget.checkShelterSnapshot("SAFETYDATA",shelter,3);
+        budget.reserve("SAFETYDATA",shelter);
+        budget.reserve("SAFETYDATA",shelter);
+        assertThrows(ApiProblem.class,()->budget.reserve("SAFETYDATA",shelter));
+        for(int i=0;i<3;i++) budget.reserve("SAFETYDATA",message);
+        assertThrows(ApiProblem.class,()->budget.reserve("SAFETYDATA",message));
+        var tomorrow=new CollectionCallBudget(db,Clock.fixed(day.plusSeconds(86400),ZoneOffset.UTC),env);
+        tomorrow.reserve("SAFETYDATA",shelter);
+        assertEquals("COLLECTION_SHELTER_SNAPSHOT_EXCEEDS_DAILY_LIMIT",
+                assertThrows(ApiProblem.class,()->tomorrow.checkShelterSnapshot("SAFETYDATA",shelter,4)).code());
+        assertEquals(7,db.count("select sum(calls) from collection_public_call_usage where quota_scope='SAFETYDATA'"));
+    }
+
+    @Test void urgentFeedsCommitWhileShelterCommitIsStillOpen() throws Exception {
+        String shelter="SAFETYDATA_VICTIM_HOUSING";
+        var urgent=List.of("KMA_EARTHQUAKE","KMA_WARNING","SAFETYDATA_DISASTER_MESSAGE");
+        db.update("update data_source set active=true where endpoint_key in (?,?,?,?)",
+                shelter,urgent.get(0),urgent.get(1),urgent.get(2));
+        var client=mock(com.disasterinfo.eodiisseo.collection.client.CollectionClient.class);
+        when(client.configuredSources()).thenReturn(Set.of(shelter,urgent.get(0),urgent.get(1),urgent.get(2)));
+        when(client.fetch(anyString(),any())).thenReturn(List.of());
+        var entered=new java.util.concurrent.CountDownLatch(1);
+        var release=new java.util.concurrent.CountDownLatch(1);
+        var writer=spy(new CollectionRecordWriter(db,json,mock(VerifiedIncidentService.class)));
+        doAnswer(call->{
+            int size=(Integer)call.callRealMethod();
+            entered.countDown();
+            assertTrue(release.await(15,java.util.concurrent.TimeUnit.SECONDS));
+            return size;
+        }).when(writer).save(any(),eq(shelter),anyList(),any());
+        when(client.fetch(eq(shelter),any())).thenReturn(List.of(new CollectedRecord("11110:7",
+                Map.of("VT_ACMDFCLTY_NM","합성 시설","LA",37.5,"LO",127.0))));
+        var service=new CollectionService(new CollectionRepository(db),client,writer,manager,Clock.systemUTC(),true);
+        var shelterRun=service.request(null,shelter,"LIVE",false).refreshRequestId();
+        var pending=urgent.stream().map(endpoint->service.request(null,endpoint,"LIVE",false).refreshRequestId()).toList();
+        try(var executor=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()){
+            var isolated=executor.submit(service::workOneShelter);
+            try {
+                assertTrue(entered.await(10,java.util.concurrent.TimeUnit.SECONDS));
+                var fast=executor.submit(()->pending.forEach(run->service.workOneDisaster()));
+                long start=System.nanoTime();
+                fast.get(8,java.util.concurrent.TimeUnit.SECONDS);
+                System.out.printf("URGENT_FEEDS_WHILE_SHELTER_TX elapsed_ms=%.2f%n",(System.nanoTime()-start)/1e6);
+                for (var run:pending) assertEquals("SUCCESS",db.one("select status from collection_run where run_id=?",run).get("status"));
+                assertEquals("RUNNING",db.one("select status from collection_run where run_id=?",shelterRun).get("status"));
+                assertEquals(0,db.count("select count(*) from shelter"));
+            } finally {
+                release.countDown();
+            }
+            isolated.get(5,java.util.concurrent.TimeUnit.SECONDS);
+        }
+        assertEquals("SUCCESS",db.one("select status from collection_run where run_id=?",shelterRun).get("status"));
+        assertEquals(1,db.count("select count(*) from shelter where active"));
     }
 
     @Test @EnabledIfEnvironmentVariable(named="EODIISSEO_FOREST_RISK_LIVE_TEST", matches="true")

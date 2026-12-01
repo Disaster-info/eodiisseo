@@ -27,6 +27,11 @@ public record Shelter(
         Integer capacity,
         Boolean isUnderground,
         String organization,
-        Instant updatedAt
+        Instant updatedAt,
+        Instant collectedAt
 ) {
+    public Shelter(UUID id, String sourceKey, String name, String address, double latitude, double longitude,
+                   ShelterType type, Integer capacity, Boolean isUnderground, String organization, Instant updatedAt) {
+        this(id, sourceKey, name, address, latitude, longitude, type, capacity, isUnderground, organization, updatedAt, null);
+    }
 }

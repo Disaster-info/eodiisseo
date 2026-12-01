@@ -2,9 +2,19 @@
 
 ## 대피시설
 
-`GET /api/v1/shelters/nearby?latitude=37.5006&longitude=127.0364&purpose=FLOOD`를 사용한다. 기존 좌표 및 `interestAreaId` 입력과 목적을 생략하는 요청도 지원한다. 목적 값은 `EARTHQUAKE_IMMEDIATE`, `EARTHQUAKE_STAY`, `FLOOD`, `WILDFIRE`, `CIVIL_DEFENSE`다.
+`GET /api/v1/shelters/nearby?latitude=37.5006&longitude=127.0364&purpose=FLOOD`를 사용한다. 기존 좌표 및 `interestAreaId` 입력을 지원한다. 목적을 생략하면 기존과 같이 지진 옥외대피장소를 반환한다. 목적 값은 `EARTHQUAKE_IMMEDIATE`, `EARTHQUAKE_STAY`, `FLOOD`, `WILDFIRE`, `CIVIL_DEFENSE`다.
 
-응답은 `baseLocation`, `searchedRadiusKm`, `shelters`를 유지한다. 각 시설에 `shelterId`, `name`, `address`, `latitude`, `longitude`, `distanceMeters`와 추가 필드 `shelterType`, `organization`, `updatedAt`, `underground`가 있다. 확인할 수 없는 추가 필드는 null일 수 있다. `distanceMeters`는 직선거리다. 시설 목록은 현재 입장 가능 여부나 이동 경로의 안전성을 보장하지 않는다. 지도나 기존 경로 조회에는 기존과 동일하게 `shelterId`를 사용한다.
+응답은 `baseLocation`, `searchedRadiusKm`, `shelters`를 유지한다. 각 시설에 `shelterId`, `name`, `address`, `latitude`, `longitude`, `distanceMeters`와 `shelterType`, `organization`, `updatedAt`, `underground`, `collectedAt`이 있다. `updatedAt`은 확인된 제공처 수정 시각이며 null일 수 있다. `collectedAt`은 서버 수집 시각이다. `distanceMeters`는 직선거리다. 시설 목록은 현재 입장 가능 여부나 이동 경로의 안전성을 보장하지 않는다. 지도나 기존 경로 조회에는 기존과 동일하게 `shelterId`를 사용한다.
+
+`FLOOD`는 지상으로 확인된 이재민 임시주거시설만 반환한다. 최대 조회 반경 안에 지하 여부 미확인 시설이 있으면 `"recommendationLimit":{"hasUnverifiedFacilities":true,"reason":"UNDERGROUND_STATUS_UNVERIFIED"}`가 함께 반환된다. 목록이 비어 있어도 제한 사유는 표시할 수 있다. 미확인 시설이 없으면 국내 조회의 `hasUnverifiedFacilities`는 false, `reason`은 null이다. 다른 목적이나 국내 범위 밖 좌표에서는 `recommendationLimit`이 null이다.
+
+### 수집 활성화
+
+- 시설별 `COLLECTION_<SOURCE>_ENABLED`와 명시적인 `COLLECTION_<SOURCE>_DAILY_LIMIT`이 필요하다. 한도 기본값은 0이다. 페이지 크기 `COLLECTION_<SOURCE>_PAGE_SIZE`의 애플리케이션 기본값은 100이다. 민방위 제공처의 문서상 최대값은 100이며, Safetydata 3종의 최대값과 시설별 계정에 적용된 일일 호출량은 미확인 상태다. [민방위대피시설 조회서비스](https://www.data.go.kr/data/15155067/openapi.do)
+- 개별 인증키는 공급처별 원장으로 집계한다. 같거나 공유로 선언한 Safetydata 인증키는 `SAFETYDATA` 원장으로 집계한다. 공유 시설 수집에는 `COLLECTION_SAFETYDATA_DAILY_LIMIT`과 양수인 `COLLECTION_SAFETYDATA_MESSAGE_RESERVE`를 설정한다. 시설 페이지는 공용 한도에서 재난문자 예약분을 제한 값으로 사용하며 시설별 한도도 함께 적용된다.
+- 첫 페이지의 전체 건수로 당일 수집 가능성을 확인한다. 고정 한도로 전체 수집이 불가능하면 `COLLECTION_SHELTER_SNAPSHOT_EXCEEDS_DAILY_LIMIT`을 기록하고 그날 자동 재시도를 중지한다. 제공처에서 전체 스냅샷의 동일 버전을 보장하는 계약이 확인되기 전에는 날짜를 넘겨 페이지를 이어 붙이지 않는다.
+- SD-003 실응답 표본에는 지상·지하 구분, 사용구분, 수정시각 필드가 없었다. 별도 자료와 시설 ID를 검증해 연결할 수 있을 때까지 지하 여부가 null이다. SD-001 및 SD-002의 `USE_SE_CD=1`은 시설 목록 노출에 사용한다. 민방위의 `OPER_STTS=사용중`과 빈 `RMV_YMD`는 목록 노출 조건이다. 출처가 알 수 없는 상태나 위치를 반환하면 기존 시설도 조회에서 보류하고 원본은 보존한다. [이재민 임시주거시설](https://safetydata.go.kr/disaster-data/view?dataSn=1341) · [민방위대피시설 표준데이터](https://www.data.go.kr/data/15021098/standard.do)
+- SD-002의 `LAST_MODF_DT`, 민방위의 `LAST_MDFCN_PNT`는 확인된 형식을 한국 시각으로 해석한다. 민방위의 `DAT_UPDT_PNT`는 데이터셋 갱신 기준으로, 시설별 최종수정시각의 대체값으로 쓰지 않는다. [지진겸용 임시주거시설](https://www.data.go.kr/data/15143248/openapi.do) · [민방위대피시설 조회서비스](https://www.data.go.kr/data/15155067/openapi.do)
 
 ## 공식 발표와 재난문자
 

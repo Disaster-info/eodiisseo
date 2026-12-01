@@ -62,10 +62,20 @@ public class CollectionService {
         }).toList();
     }
     public void workOne(){
+        workOne(null);
+    }
+    public void workOneDisaster(){
+        workOne(false);
+    }
+    public void workOneShelter(){
+        workOne(true);
+    }
+    private void workOne(Boolean shelterLane){
         if(!enabled)return;
-        var job=tx.execute(status->{repository.gate();repository.expire(clock.instant());repository.finishBatches(clock.instant());var row=repository.pending();if(row!=null&&!repository.heartbeat((UUID)row.get("run_id"),clock.instant()))throw new IllegalStateException("Lease lost");return row;});
+        var job=tx.execute(status->{repository.gate();repository.expire(clock.instant());repository.finishBatches(clock.instant());var row=repository.pending(shelterLane);if(row!=null&&!repository.heartbeat((UUID)row.get("run_id"),clock.instant()))throw new IllegalStateException("Lease lost");return row;});
         if(job==null)return;
         UUID run=(UUID)job.get("run_id"),source=(UUID)job.get("source_id");String endpoint=(String)job.get("endpoint_key");
+        boolean shelter=com.disasterinfo.eodiisseo.collection.client.PublicCollectionClient.shelterSource(endpoint);
         int received=0;
         try{
             var zone=ZoneId.of("Asia/Seoul");
@@ -79,7 +89,8 @@ public class CollectionService {
             var details=fetchWarningDetails(endpoint,source,records,heartbeat);
             Instant detailObserved=clock.instant();
             tx.executeWithoutResult(status->{
-                repository.gate();if(!repository.heartbeat(run,clock.instant()))throw new IllegalStateException("Lease lost");
+                if (!shelter) repository.gate();
+                if(!repository.heartbeat(run,clock.instant()))throw new IllegalStateException("Lease lost");
                 var savedAt=clock.instant();
                 int saved=writer.save(source,endpoint,records,savedAt);
                 if(alertIntake!=null)alertIntake.stage(source,endpoint,run,savedAt);
@@ -131,7 +142,8 @@ public class CollectionService {
             if(latest!=null){
                 if("RUNNING".equals(latest.get("status")))continue;
                 if("FAILED".equals(latest.get("status"))){
-                    if("COLLECTION_DAILY_QUOTA_EXHAUSTED".equals(latest.get("error_code"))){
+                    if(Set.of("COLLECTION_DAILY_QUOTA_EXHAUSTED","COLLECTION_SHELTER_SNAPSHOT_EXCEEDS_DAILY_LIMIT")
+                            .contains(Objects.toString(latest.get("error_code"),""))){
                         var zone=ZoneId.of("Asia/Seoul");
                         if(LocalDate.ofInstant(com.disasterinfo.eodiisseo.auth.repository.OwnedDatabase.instant(latest.get("retry_at")),zone)
                                 .equals(LocalDate.ofInstant(clock.instant(),zone)))continue;

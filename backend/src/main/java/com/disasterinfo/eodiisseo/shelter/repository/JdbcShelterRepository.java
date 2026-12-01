@@ -45,7 +45,7 @@ public class JdbcShelterRepository implements ShelterRepository {
     private static final String SELECT = """
             select shelter_id, source_record_key, shelter.name, address,
                    ST_Y(point::geometry) as latitude, ST_X(point::geometry) as longitude,
-                   shelter_type, capacity, is_underground, source_updated_at, s.name as organization
+                   shelter_type, capacity, is_underground, source_updated_at, collected_at, s.name as organization
             from shelter join data_source s using(source_id)
             """;
 
@@ -111,6 +111,6 @@ public class JdbcShelterRepository implements ShelterRepository {
                 rs.getObject("capacity", Integer.class),
                 rs.getObject("is_underground", Boolean.class),
                 rs.getString("organization"),
-                updatedAt == null ? null : updatedAt.toInstant());
+                updatedAt == null ? null : updatedAt.toInstant(), rs.getTimestamp("collected_at").toInstant());
     }
 }

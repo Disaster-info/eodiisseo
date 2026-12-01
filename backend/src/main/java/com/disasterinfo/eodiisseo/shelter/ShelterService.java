@@ -76,26 +76,36 @@ public class ShelterService {
         }
         BusinessException refreshFailure = null;
         try {
-            if(refreshOnQuery&&!collectionWorkerEnabled)refresh(base);
+            if(refreshOnQuery&&!collectionWorkerEnabled
+                    && (request.purpose()==null || request.purpose()==NearbyShelterRequest.Purpose.EARTHQUAKE_IMMEDIATE)) refresh(base);
         } catch (BusinessException e) {
             refreshFailure = e;
         }
         List<Shelter> shelters = shelterRepository.findWithin(base.latitude(), base.longitude(),
                 radius.maxRadiusKm() * 1000 * SEARCH_MARGIN);
+        var eligible = shelters.stream().filter(shelter -> fits(request.purpose(), shelter)).toList();
         if (refreshFailure != null) {
             // 저장된 대피소가 없으면 "주변에 대피소 없음"으로 오인하지 않도록 원래 오류(502/504)를 그대로 돌려준다
-            if (shelters.isEmpty()) {
+            if (eligible.isEmpty()) {
                 throw refreshFailure;
             }
             log.warn("Shelter refresh failed ({}); answering from stored shelters", refreshFailure.getErrorCode());
         }
-        return pickNearest(base, shelters.stream().filter(shelter -> fits(request.purpose(), shelter)).toList());
+        var result = pickNearest(base, eligible);
+        if (request.purpose() != NearbyShelterRequest.Purpose.FLOOD) return result;
+        boolean unverified = shelters.stream().anyMatch(s -> s.type() == ShelterType.TEMPORARY_HOUSING
+                && s.isUnderground() == null
+                && Math.round(GeoUtils.distanceKm(base.latitude(), base.longitude(), s.latitude(), s.longitude()) * 1000)
+                    <= radius.maxRadiusKm() * 1000L);
+        return new NearbyShelterResponse(base, result.searchedRadiusKm(), result.shelters(),
+                new NearbyShelterResponse.RecommendationLimit(unverified,
+                        unverified ? "UNDERGROUND_STATUS_UNVERIFIED" : null));
     }
 
     private static boolean fits(NearbyShelterRequest.Purpose purpose, Shelter shelter) {
-        if (purpose == null) return true;
+        if (purpose == null) purpose = NearbyShelterRequest.Purpose.EARTHQUAKE_IMMEDIATE;
         return switch (purpose) {
-            case EARTHQUAKE_IMMEDIATE -> shelter.type() == ShelterType.EARTHQUAKE_OUTDOOR;
+            case EARTHQUAKE_IMMEDIATE -> shelter.type() == ShelterType.EARTHQUAKE_OUTDOOR && !Boolean.TRUE.equals(shelter.isUnderground());
             case EARTHQUAKE_STAY -> shelter.type() == ShelterType.EARTHQUAKE_TEMPORARY;
             case FLOOD -> shelter.type() == ShelterType.TEMPORARY_HOUSING && Boolean.FALSE.equals(shelter.isUnderground());
             case WILDFIRE -> shelter.type() == ShelterType.TEMPORARY_HOUSING;
@@ -197,7 +207,7 @@ public class ShelterService {
         List<NearbyShelterResponse.Item> sorted = shelters.stream()
                 .map(s -> new NearbyShelterResponse.Item(s.id(), s.name(), s.address(), s.latitude(), s.longitude(),
                         (int) Math.round(GeoUtils.distanceKm(base.latitude(), base.longitude(), s.latitude(), s.longitude()) * 1000),
-                        s.type(), s.organization(), s.updatedAt(), s.isUnderground()))
+                        s.type(), s.organization(), s.updatedAt(), s.isUnderground(), s.collectedAt()))
                 .sorted(Comparator.comparingInt(NearbyShelterResponse.Item::distanceMeters)
                         .thenComparing(i -> i.shelterId().toString()))
                 .toList();

@@ -33,8 +33,12 @@ public class CollectionCallBudget {
 
     private void reserveCall(String scope,String operation,boolean priority) {
         var korea = ZonedDateTime.now(clock.withZone(ZoneId.of("Asia/Seoul")));
-        int limit = env.getProperty("COLLECTION_"+scope+"_DAILY_LIMIT",Integer.class,
-                PublicCollectionClient.FOREST.equals(scope) ? 0 : PublicCollectionClient.KMA_HUB_REGION.equals(scope) ? 1 : 1000);
+        int limit = dailyLimit(scope);
+        int operationLimit = Integer.MAX_VALUE;
+        if (PublicCollectionClient.shelterSource(operation)) {
+            operationLimit = dailyLimit(operation);
+            limit = shelterScopeLimit(scope,operation);
+        }
         if ("KMA".equals(scope) && java.util.Set.of("getWthrWrnMsg","getPwnCd").contains(operation)) {
             int reserved=env.getProperty("COLLECTION_KMA_BASIC_RESERVE",Integer.class,20);
             if(reserved<1)throw new IllegalArgumentException("Invalid KMA basic call reserve");
@@ -43,7 +47,7 @@ public class CollectionCallBudget {
             if(limit<=reserved)throw exhausted();
             limit-=reserved;
         }
-        if (limit <= 0) throw exhausted();
+        if (limit <= 0 || operationLimit <= 0) throw exhausted();
         var day = java.sql.Date.valueOf(korea.toLocalDate());
         int changed = db.update("""
                 insert into collection_public_call_usage values(?,?,1,jsonb_build_object(?::text,1))
@@ -51,8 +55,37 @@ public class CollectionCallBudget {
                     operations=jsonb_set(collection_public_call_usage.operations,array[?::text],
                          to_jsonb(coalesce((collection_public_call_usage.operations->>?::text)::integer,0)+1))
                 where collection_public_call_usage.calls<?
-                """,scope,day,operation,operation,operation,limit);
+                    and coalesce((collection_public_call_usage.operations->>?::text)::integer,0)<?
+                """,scope,day,operation,operation,operation,limit,operation,operationLimit);
         if (changed != 1) throw exhausted();
+    }
+
+    private int dailyLimit(String scope) {
+        return env.getProperty("COLLECTION_"+scope+"_DAILY_LIMIT",Integer.class,
+                PublicCollectionClient.shelterSource(scope) || PublicCollectionClient.FOREST.equals(scope)
+                        ? 0 : PublicCollectionClient.KMA_HUB_REGION.equals(scope) ? 1 : 1000);
+    }
+
+    private int shelterScopeLimit(String scope, String operation) {
+        if (scope.equals(operation)) return dailyLimit(operation);
+        int reserve = env.getProperty("COLLECTION_SAFETYDATA_MESSAGE_RESERVE",Integer.class,0);
+        int shared = env.getProperty("COLLECTION_SAFETYDATA_DAILY_LIMIT",Integer.class,0);
+        return reserve > 0 && shared > reserve ? shared - reserve : 0;
+    }
+
+    public void checkShelterSnapshot(String scope, String operation, long totalPages) {
+        int limit = shelterScopeLimit(scope,operation);
+        if (totalPages > Math.min(limit,dailyLimit(operation)))
+            throw new ApiProblem(503,"COLLECTION_SHELTER_SNAPSHOT_EXCEEDS_DAILY_LIMIT",
+                    "Full shelter snapshot exceeds the configured daily budget.");
+        var day = java.sql.Date.valueOf(LocalDate.now(clock.withZone(ZoneId.of("Asia/Seoul"))));
+        var usage = db.one("""
+                select calls,coalesce((operations->>?::text)::integer,0) operation_calls
+                from collection_public_call_usage where quota_scope=? and korea_day=?
+                """,operation,scope,day);
+        long remaining = totalPages - 1; // Page one was charged before HTTP.
+        if (usage == null || remaining > limit - ((Number)usage.get("calls")).longValue()
+                || remaining > dailyLimit(operation) - ((Number)usage.get("operation_calls")).longValue()) throw exhausted();
     }
 
     private int remainingBasicReserve(ZonedDateTime korea, int baseline, int limit) {
