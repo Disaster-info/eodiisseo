@@ -2,12 +2,10 @@
 import * as Location from 'expo-location';
 import { createContext, useCallback, useContext, useEffect, useRef, useState, ReactNode } from 'react';
 import { AppState } from 'react-native';
-import { router } from 'expo-router';
 import { notify } from '../components/ui';
 import { endSession, logoutSession, restoreSession, setOnSessionExpired, withTimeout } from '../data/api';
 import { Noti, areaApi, fetchGroups, getConsent, notiApi, patchConsent, putLocation, withdrawMember } from '../data/server';
 import { getItem, removeItem, setItem } from '../data/storage';
-import { unregisterPush, watchPush } from '../data/push';
 import { LatLon, Place, regionOf } from '../data/tmap';
 import { Area, Group, MemberInfo, Provider } from '../data/types';
 
@@ -73,10 +71,6 @@ function useAppState() {
   }, []);
   const [ready, setReady] = useState(false); // 저장된 로그인 확인이 끝났는지 (끝나기 전엔 화면을 그리지 않아 로그인 화면이 깜빡이지 않음)
   const memberId = member?.id;
-  useEffect(() => {
-    if (!memberId || !noti.on) return;
-    return watchPush(memberId, id => router.push(`/disasters/${id}`));
-  }, [memberId, noti.on]);
   const operator = !!member?.operator;
   // 지금 로그인한 회원 번호: 로그아웃·계정 전환 뒤 늦게 온 이전 회원의 응답을 버리는 데 씀
   const owner = useRef<string | undefined>(undefined);
@@ -228,16 +222,7 @@ function useAppState() {
     return true;
   };
   const rename = (name: string) => setMember(m => (m ? { ...m, name } : m)); // ponytail: 이름 변경 API 가 없어 이 기기 화면에만
-  const logout = () => {
-    const attempt = ++loginTry.current;
-    void (async () => {
-      if (memberId) await withTimeout(unregisterPush(memberId), 4000, '기기 등록 해제 시간 초과').catch(() => {});
-      if (loginTry.current !== attempt) return;
-      void logoutSession();
-      setMember(null);
-      clearAccount();
-    })();
-  };
+  const logout = () => { loginTry.current++; logoutSession(); setMember(null); clearAccount(); }; // 서버 세션 종료 + 저장된 토큰 삭제
   // FS-AUTH-004: 인증 만료 → 재인증 필요 상태
   const expire = () => { loginTry.current++; endSession(); setMember(null); clearAccount(); setLoginNotice('로그인이 만료되었습니다. 다시 로그인해 주세요.'); };
 

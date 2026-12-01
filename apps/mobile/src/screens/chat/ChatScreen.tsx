@@ -4,11 +4,11 @@ import { useEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, ActivityIndicator, ScrollView, Text, TextInput, View, type ScrollViewInstance } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Badge, Btn, Chip, Header, Icon, notify, useLayout, useTheme } from '../../components/ui';
-import { AI_QUESTION_MAX, aiConsent, askGuidance, errText, useLoad } from '../../data/server';
+import { Badge, Btn, Chip, Header, Icon, useLayout, useTheme } from '../../components/ui';
+import { AI_QUESTION_MAX, askGuidance, errText } from '../../data/server';
 
 // retry = 실패한 답의 원래 질문 (다시 시도 버튼으로 같은 질문을 다시 보냄)
-type Msg = { id: number; me: boolean; text: string; sources?: string[]; fallback?: boolean; failed?: boolean; retry?: string; conversationId?: string };
+type Msg = { id: number; me: boolean; text: string; sources?: string[]; fallback?: boolean; failed?: boolean; retry?: string };
 const SUGGEST = ['지진이 나면 어떻게 해요?', '집 앞이 침수되고 있어요', '산불 연기가 보여요'];
 
 
@@ -18,18 +18,6 @@ export default function ChatScreen() {
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [q, setQ] = useState('');
   const [pending, setPending] = useState(false);
-  const [changingConsent, setChangingConsent] = useState(false);
-  const consent = useLoad('ai-consent', aiConsent.get);
-  const conversation = useRef<string | undefined>(undefined);
-  const changeConsent = (granted: boolean) => {
-    if (changingConsent) return;
-    setChangingConsent(true);
-    void aiConsent.set(granted).then(() => {
-      if (!granted) conversation.current = undefined;
-      return consent.reload();
-    }).catch(error => notify('외부 AI 동의 설정을 저장하지 못했어요', errText(error)))
-      .finally(() => setChangingConsent(false));
-  };
   const scroll = useRef<ScrollViewInstance>(null); // RN 0.88: ref 타입은 컴포넌트가 아닌 인스턴스 타입
   const { bottom } = useSafeAreaInsets();
   const alive = useRef(true); // 화면을 떠난 뒤 도착한 답은 버림
@@ -49,12 +37,11 @@ export default function ChatScreen() {
     else setMsgs(m => m.map(x => (x.id === retryOf ? { ...x, retry: undefined } : x)));
     setPending(true);
     // 서버가 공식 자료를 검색해 근거가 있을 때만 AI 답변, 없으면 기본 행동요령(FALLBACK). 응답 제한 60초 (askGuidance)
-    askGuidance(t, conversation.current).then(a => ({ id: Date.now(), me: false, ...a }), e => ({ id: Date.now(), me: false, failed: true, fallback: true, retry: t,
+    askGuidance(t).then(a => ({ id: Date.now(), me: false, ...a }), e => ({ id: Date.now(), me: false, failed: true, fallback: true, retry: t,
       text: `답변을 받지 못했어요. (${errText(e)})\n위급하면 바로 119에 신고하고 공식 재난문자·방송 안내를 따르세요.` }))
       .then((a: Msg) => {
         busy.current = false;
         if (!alive.current) return;
-        if (!a.failed) conversation.current = a.conversationId;
         setMsgs(m => [...m, a]);
         AccessibilityInfo.announceForAccessibility(a.failed ? '답변을 받지 못했어요' : a.fallback ? '기본 행동요령을 안내했어요' : '행동요령 답변이 도착했어요');
         setPending(false);
@@ -73,15 +60,6 @@ export default function ChatScreen() {
           <Icon name="information-circle" size={18} color={C.headSub} />
           <Text style={[s.muted, { color: C.headSub, flex: 1, marginTop: 0 }]}>행정안전부·소방청·기상청·산림청 공식 자료를 근거로 AI가 안내해요. 위급하면 바로 신고하세요.</Text>
         </View>
-        {consent.data?.processingEnabled && <View style={s.card}>
-          <Text style={s.muted}>외부 AI에는 질문의 의도와 필요한 상황 정보만 전달돼요. 동의 상태는 설정에서 바꿀 수 있어요.</Text>
-          {consent.data.consented
-            ? <Btn title="외부 AI 동의 철회" onPress={() => changeConsent(false)} outline />
-            : <View style={[s.row, { flexWrap: 'wrap', gap: 8 }]}>
-              <Btn title="외부 AI 처리에 동의" onPress={() => changeConsent(true)} />
-              {!consent.data.explicitlyDenied && <Btn title="동의하지 않음" onPress={() => changeConsent(false)} outline />}
-            </View>}
-        </View>}
         {msgs.length === 0 && (
           <View style={[s.row, { flexWrap: 'wrap' }]}>{SUGGEST.map(x => <Chip key={x} text={x} on={false} onPress={() => ask(x)} />)}</View>
         )}

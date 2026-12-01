@@ -166,33 +166,14 @@ const detailFields = (r: RawShelterDetail) => ({
 const DETAIL_MAX = 5; // ponytail: 목록 API 에 유형·수용인원이 없어 가까운 5곳만 상세 조회. 목록 API 가 주면 제거
 
 /** 가까운 대피소: 서버가 1km 부터 넓혀 찾은 첫 반경과 직선거리순 목록 (최대 5km, 없으면 빈 목록) */
-export type ShelterPurpose = 'EARTHQUAKE_IMMEDIATE' | 'EARTHQUAKE_STAY' | 'FLOOD' | 'WILDFIRE' | 'CIVIL_DEFENSE';
-export async function fetchShelters(where: { lat: number; lon: number } | { areaId: string }, purpose?: ShelterPurpose): Promise<{ radius: number; list: Shelter[] }> {
-  const location = 'areaId' in where ? { interestAreaId: where.areaId } : { latitude: where.lat, longitude: where.lon };
-  const r = await call<{ searchedRadiusKm: number; shelters: { shelterId: string; name: string; address: string; latitude: number; longitude: number; distanceMeters: number; shelterType?: string; organization?: string; updatedAt?: string }[] }>(
-    `/api/v1/shelters/nearby?${q(purpose ? { ...location, purpose } : location)}`);
-  const list: Shelter[] = (r.shelters ?? []).map(x => ({ id: x.shelterId, name: x.name, addr: x.address, lat: x.latitude, lon: x.longitude, distance: Math.round(x.distanceMeters / 100) / 10,
-    type: x.shelterType ? SHELTER_TYPE[x.shelterType] : undefined, org: x.organization, updatedAt: x.updatedAt ? stamp(x.updatedAt) : undefined }));
+export async function fetchShelters(where: { lat: number; lon: number } | { areaId: string }): Promise<{ radius: number; list: Shelter[] }> {
+  const r = await call<{ searchedRadiusKm: number; shelters: { shelterId: string; name: string; address: string; latitude: number; longitude: number; distanceMeters: number }[] }>(
+    `/api/v1/shelters/nearby?${q('areaId' in where ? { interestAreaId: where.areaId } : { latitude: where.lat, longitude: where.lon })}`);
+  const list: Shelter[] = (r.shelters ?? []).map(x => ({ id: x.shelterId, name: x.name, addr: x.address, lat: x.latitude, lon: x.longitude, distance: Math.round(x.distanceMeters / 100) / 10 }));
   const details = await Promise.allSettled(list.slice(0, DETAIL_MAX).map(x => call<RawShelterDetail>(`/api/v1/shelters/${x.id}`)));
   details.forEach((d, i) => { if (d.status === 'fulfilled') Object.assign(list[i], detailFields(d.value)); });
   return { radius: r.searchedRadiusKm, list };
 }
-
-type OfficialMessagePanel = {
-  collectionStatus: string;
-  messages?: { messageId: string; organization?: string; collectedAt?: string; officialPayload: { MSG_CN?: string; RCPTN_RGN_NM?: string } }[];
-};
-type OfficialWarningPanel = {
-  dataStatus: string;
-  notices?: { noticeId: string; organization?: string; issuedAtKst?: string;
-    officialPayload?: { title?: string }; bulletin?: { t4?: string };
-    warningDetails?: { hazard: string; level: string; action: string; officialCode?: { areaName?: string } }[] }[];
-};
-export const fetchOfficialFeeds = () => call<{ officialFeeds?: {
-  weatherWarnings?: OfficialWarningPanel;
-  disasterMessages?: OfficialMessagePanel;
-  wildfireMessages?: OfficialMessagePanel;
-} }>('/api/v1/dashboard');
 /** 대피소 한 곳 (경로 화면). 없으면 null */
 export async function fetchShelter(id: string): Promise<Shelter | null> {
   try {
@@ -299,15 +280,9 @@ export const checkItem = (listId: string, itemId: string, completed: boolean) =>
 // ── AI 행동요령 (FS-CHAT-001) ─────────────────────────
 export const AI_QUESTION_MAX = 2000; // 백엔드 ChatRequest.MAX_LENGTH 와 같게
 // 공식 자료 검색 + AI 생성이라 일반 요청(15초)보다 길게 기다림
-type AiConsent = { hasRecord: boolean; consented: boolean; explicitlyDenied: boolean; processingEnabled: boolean };
-export const aiConsent = {
-  get: () => call<AiConsent>('/api/v1/members/me/ai-consent'),
-  set: (consented: boolean) => call<AiConsent>('/api/v1/members/me/ai-consent', send('PATCH', { consented })),
-};
-export async function askGuidance(question: string, conversationId?: string) {
-  const r = await call<{ answerType: 'AI' | 'FALLBACK'; answer: string; conversationId?: string; sources: { organization: string; title: string }[] }>('/api/v1/ai/guidance', send('POST', { question, conversationId }), 60_000);
-  return { text: r.answer, fallback: r.answerType !== 'AI', conversationId: r.conversationId,
-    sources: (r.sources ?? []).map(x => `${x.organization} · ${x.title}`) };
+export async function askGuidance(question: string) {
+  const r = await call<{ answerType: 'AI' | 'FALLBACK'; answer: string; sources: { organization: string; title: string }[] }>('/api/v1/ai/guidance', send('POST', { question }), 60_000);
+  return { text: r.answer, fallback: r.answerType !== 'AI', sources: (r.sources ?? []).map(x => `${x.organization} · ${x.title}`) };
 }
 
 // ── 회원·위치 ─────────────────────────────────────────

@@ -8,7 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { DisasterCard } from '../../components/disaster';
 import { BandTabs, Coupon } from '../../components/ticket';
 import { Btn, Empty, Header, useLayout, useTheme } from '../../components/ui';
-import { errText, fetchDisasterPage, fetchOfficialFeeds, sameRegion, stamp, useLoad } from '../../data/server';
+import { errText, fetchDisasterPage, sameRegion } from '../../data/server';
 import { Disaster, DisasterType, TYPES } from '../../data/types';
 import { useApp } from '../../store/AppContext';
 
@@ -37,8 +37,6 @@ export default function DisasterListScreen() {
   const [moreLoading, setMoreLoading] = useState(false);
   const ended = state === '종료·해제';
   const key = `${type}|${state}|${retry}`;
-  const official = useLoad(ended ? null : 'official-disasters', fetchOfficialFeeds);
-  const [showOfficial, setShowOfficial] = useState(false);
   const pageOf = (page: number) => fetchDisasterPage({ type: type === '전체' ? undefined : type as DisasterType, ended }, page);
 
   // 필터가 바뀌면 첫 묶음부터. 늦게 온 이전 필터의 응답은 버림
@@ -86,31 +84,6 @@ export default function DisasterListScreen() {
             <BandTabs label="재난 유형" items={TABS.map(t => ({ value: t, label: t }))} value={type} onChange={setType} />
             <BandTabs label="재난 상태" items={STATES.map(t => ({ value: t, label: t }))} value={state} onChange={setState} />
             {ended && <Text style={s.muted}>종료·해제된 재난은 종료 시점부터 90일간 보관돼요.</Text>}
-            {!ended && <Btn title={showOfficial ? '공식 발표 접기' : '공식 발표와 재난문자'} onPress={() => setShowOfficial(v => !v)} />}
-            {!ended && showOfficial && <Coupon>
-              {official.error || !official.data?.officialFeeds ? <Text style={s.muted}>공식 발표 자료를 확인할 수 없어요.</Text> : <>
-                {(() => {
-                  const feeds = official.data.officialFeeds;
-                  const warnings = feeds.weatherWarnings;
-                  const messages = type === '산불' ? feeds.wildfireMessages : feeds.disasterMessages;
-                  return <>
-                    <Text style={s.muted}>기상특보 · {warnings?.dataStatus === 'LATEST' ? '최근 수집' : '최신 수집 범위 미확인'}</Text>
-                    {warnings?.notices?.map(row => <View key={row.noticeId}>
-                      <Text style={s.muted}>{row.officialPayload?.title || '기상청 공식 발표'} · {row.issuedAtKst || '발표시각 미확인'}</Text>
-                      {!!row.bulletin?.t4 && <Text style={s.muted}>{row.bulletin.t4}</Text>}
-                      {row.warningDetails?.map((detail, index) => <Text key={index} style={s.muted}>
-                        {detail.officialCode?.areaName || '구역 미확인'} · {detail.hazard} · {detail.level} · {detail.action}
-                      </Text>)}
-                    </View>)}
-                    <Text style={s.muted}>{type === '산불' ? '산불 관련 재난문자' : '긴급재난문자'} · {messages?.collectionStatus === 'RECENT_SUCCESS' ? '최근 수집' : '최신 수집 범위 미확인'}</Text>
-                    {messages?.messages?.map(row => <View key={row.messageId}>
-                      <Text style={s.muted}>{row.officialPayload.MSG_CN}</Text>
-                      <Text style={s.muted}>{row.organization} · {row.officialPayload.RCPTN_RGN_NM} · {stamp(row.collectedAt)}</Text>
-                    </View>)}
-                  </>;
-                })()}
-              </>}
-            </Coupon>}
             {!cur && <ActivityIndicator color={C.tabOn} accessibilityLabel="재난 정보를 불러오는 중" />}
             {cur?.list.length === 0 && !cur.error && <Coupon><Empty icon="search-outline" text="조건에 맞는 재난 정보가 없어요." /></Coupon>}
           </View>
