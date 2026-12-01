@@ -78,6 +78,23 @@ public class OfficialDisasterQueryService {
 
     public record VerifiedList(List<Map<String,Object>> rows, String dataStatus) {}
 
+    @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    public String dashboardStatus() {
+        try {
+            var scope=verifiedList(null,null,0,1,true);
+            return scope.rows().isEmpty()?"VERIFIED_EMPTY":scope.dataStatus();
+        } catch(DashboardException unavailable) {
+            return switch(unavailable.reason()) {
+                case DISASTER_COLLECTION_NOT_STARTED -> "NOT_STARTED";
+                case DISASTER_COLLECTION_FAILED -> "FAILED";
+                case DISASTER_COLLECTION_PARTIAL -> "PARTIAL";
+                case DISASTER_COLLECTION_STALE -> "STALE";
+                case DISASTER_COVERAGE_UNVERIFIED -> "COVERAGE_UNVERIFIED";
+                default -> throw unavailable;
+            };
+        }
+    }
+
     public boolean hasCurrentCoverage(UUID disasterId) {
         return countCurrentlyCovered(List.of(Map.of("disaster_id", disasterId))) == 1;
     }

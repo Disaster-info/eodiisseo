@@ -27,6 +27,8 @@ public class DashboardController {
     private final DashboardDisasterQueryService disasters;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private OfficialDashboardFeeds feeds;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.disasterinfo.eodiisseo.disaster.service.OfficialDisasterQueryService coverage;
 
     public DashboardController(DashboardService dashboard, DashboardDisasterQueryService disasters) {
         this.dashboard = dashboard;
@@ -40,9 +42,14 @@ public class DashboardController {
                                        @RequestParam(required = false) String interestAreaId) {
         MemberPrincipal member = requirePrincipal(principal);
         var response = dashboard.getDashboard(member.memberId(), member.sessionId(), new DashboardQuery(latitude, longitude, interestAreaId));
-        if (feeds == null) return response;
         return new DashboardResponse(response.baseLocation(), response.weather(), response.weatherStatus(),
-                response.majorDisasters(), feeds.read());
+                response.majorDisasters(), feeds==null?null:feeds.read(),majorDisasterStatus());
+    }
+
+    private String majorDisasterStatus(){
+        if(coverage==null)return null;
+        try{return coverage.dashboardStatus();}
+        catch(org.springframework.dao.DataAccessException unavailable){return "UNAVAILABLE";}
     }
 
     @GetMapping("/api/v1/disasters")

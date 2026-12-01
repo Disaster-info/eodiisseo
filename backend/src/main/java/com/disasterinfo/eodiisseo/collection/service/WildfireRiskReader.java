@@ -44,8 +44,8 @@ public class WildfireRiskReader {
                     analysis_time desc,record_id desc limit 30
                 """,regionCode,regionCode,local,local.minusHours(3),local,local);
         var source=db.one("""
-                select s.active,r.status,r.finished_at from data_source s left join lateral (
-                    select status,finished_at from collection_run where source_id=s.source_id and mode='LIVE'
+                select s.active,r.run_id,r.status,r.finished_at from data_source s left join lateral (
+                    select run_id,status,finished_at from collection_run where source_id=s.source_id and mode='LIVE'
                     order by started_at desc,run_id desc limit 1
                 ) r on true where s.endpoint_key='FOREST_WILDFIRE_RISK'
                 """);
@@ -59,9 +59,19 @@ public class WildfireRiskReader {
                     "phase",time.isAfter(now)?"UPCOMING":expires.isAfter(now)?"CURRENT":"EXPIRED",
                     "stale",!expires.isAfter(now),"officialPayload",json.readTree((String)row.get("payload")));
         }).toList();
+        boolean searched=source!=null && source.get("run_id")!=null && "SUCCESS".equals(status)
+                && db.count("""
+                        select count(*) from collection_wildfire_region_receipt
+                        where run_id=? and (cast(? as text) is null or region_code=?)
+                        """,source.get("run_id"),regionCode,regionCode)>0;
+        boolean valid=forecasts.stream().anyMatch(f->!Boolean.TRUE.equals(f.get("stale")));
+        String dataStatus=switch(status){
+            case "FAILED","RUNNING","INACTIVE","NOT_STARTED" -> status;
+            default -> valid?"AVAILABLE":!forecasts.isEmpty()?"EXPIRED":searched?"NO_VALID_FORECAST":"NOT_COLLECTED";
+        };
         return OwnedDatabase.object("classification","WILDFIRE_RISK_FORECAST","collectionStatus",status,
                 "lastRunFinishedAt",source==null?null:OwnedDatabase.instant(source.get("finished_at")),
                 "organization","산림청 국립산림과학원","sourceUrl","https://www.data.go.kr/data/15084817/openapi.do",
-                "forecasts",forecasts);
+                "forecasts",forecasts,"dataStatus",dataStatus);
     }
 }

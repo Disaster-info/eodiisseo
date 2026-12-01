@@ -23,6 +23,7 @@ public class CollectionService {
     private final TransactionTemplate tx;private final Clock clock;private final boolean enabled;
     @Value("${COLLECTION_FAILURE_RETRY_SECONDS:60}") private long failureRetrySeconds=60;
     @Value("${COLLECTION_RATE_LIMIT_RETRY_SECONDS:3600}") private long rateLimitRetrySeconds=3600;
+    @Value("${COLLECTION_SHELTER_SNAPSHOT_SYNC_ENABLED:false}") private boolean shelterSnapshotSync;
     public CollectionService(CollectionRepository repository,CollectionClient client,CollectionRecordWriter writer,
             PlatformTransactionManager manager,Clock clock,@Value("${COLLECTION_WORKER_ENABLED:false}") boolean enabled){
         this.repository=repository;this.client=client;this.writer=writer;this.tx=new TransactionTemplate(manager);this.clock=clock;this.enabled=enabled;
@@ -82,6 +83,9 @@ public class CollectionService {
             LocalDate day=LocalDate.ofInstant(clock.instant(),zone);
             Runnable heartbeat=()->tx.executeWithoutResult(status->{if(!repository.heartbeat(run,clock.instant()))throw new IllegalStateException("Lease lost");});
             var records=client.fetch(endpoint,heartbeat);
+            var forestScope="FOREST_WILDFIRE_RISK".equals(endpoint)
+                    && client instanceof com.disasterinfo.eodiisseo.collection.client.PublicCollectionClient publicClient
+                    ? publicClient.forestRegions():List.<String>of();
             boolean completeNoticeWindow=client instanceof com.disasterinfo.eodiisseo.collection.client.PublicCollectionClient
                     && Set.of("KMA_EARTHQUAKE","KMA_WARNING").contains(endpoint)
                     && day.equals(LocalDate.ofInstant(clock.instant(),zone));
@@ -92,7 +96,13 @@ public class CollectionService {
                 if (!shelter) repository.gate();
                 if(!repository.heartbeat(run,clock.instant()))throw new IllegalStateException("Lease lost");
                 var savedAt=clock.instant();
+                boolean sync=shelter && shelterSnapshotSync
+                        && client instanceof com.disasterinfo.eodiisseo.collection.client.PublicCollectionClient;
+                if(sync) writer.requirePlausibleShelterSnapshot(source,run,records.size());
                 int saved=writer.save(source,endpoint,records,savedAt);
+                if(sync) writer.deactivateMissingShelters(source,endpoint,records);
+                for(String region:forestScope)
+                    repository.database().update("insert into collection_wildfire_region_receipt values(?,?)",run,region);
                 if(alertIntake!=null)alertIntake.stage(source,endpoint,run,savedAt);
                 repository.finish(run,true,records.size(),saved,clock.instant());repository.finishBatches(clock.instant());
                 if(completeNoticeWindow)

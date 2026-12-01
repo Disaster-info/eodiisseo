@@ -95,6 +95,28 @@ public class CollectionRecordWriter {
         }
     }
 
+    void requirePlausibleShelterSnapshot(UUID source,UUID run,int size) {
+        long previous=db.count("""
+                select coalesce((select records_received from collection_run
+                  where source_id=? and run_id<>? and status='SUCCESS' and mode='LIVE' and records_received>0
+                  order by finished_at desc,run_id desc limit 1),0)::bigint
+                """,source,run);
+        long active=db.count("select count(*) from shelter where source_id=? and active",source);
+        if(size==0 || size*100L<Math.max(previous,active)*95L)
+            throw new com.disasterinfo.eodiisseo.auth.exception.ApiProblem(502,"SHELTER_SNAPSHOT_REVIEW_REQUIRED",
+                    "Shelter snapshot is empty or substantially smaller than the previous inventory.");
+    }
+
+    void deactivateMissingShelters(UUID source,String endpoint,List<CollectedRecord> records) {
+        if(records.isEmpty()) throw new IllegalArgumentException("Empty snapshot cannot deactivate facilities");
+        var keys=records.stream().map(r->shelterPrefix(endpoint)+r.key()).toList();
+        db.update("""
+                update shelter s set active=false where s.source_id=? and s.active
+                  and not exists(select 1 from jsonb_array_elements_text(?::jsonb) as seen(key)
+                                 where seen.key=s.source_record_key)
+                """,source,json.writeValueAsString(keys));
+    }
+
     private record ShelterRow(UUID rawId, String key, Object payload, String hash, UUID shelterId,
                               String canonicalKey, String name, String address, Double lon, Double lat,
                               String type, Integer capacity, Boolean underground, boolean eligible, String updatedAt) {}
@@ -103,12 +125,7 @@ public class CollectionRecordWriter {
         var p=record.payload();
         boolean civil="CIVIL_SHELTER".equals(endpoint);
         String name=Objects.toString(p.get(civil?"FCLT_NM":"VT_ACMDFCLTY_NM"),"");
-        String prefix=switch(endpoint){
-            case "SAFETYDATA_EARTHQUAKE_HOUSING" -> "SAFETYDATA:DSSP-IF-20661:";
-            case "SAFETYDATA_VICTIM_HOUSING" -> "SAFETYDATA:DSSP-IF-10945:";
-            case "CIVIL_SHELTER" -> "DATA_GO_KR:CIVIL_SHELTER:";
-            default -> "SAFETYDATA:DSSP-IF-10943:";
-        };
+        String prefix=shelterPrefix(endpoint);
         String type=switch(endpoint){
             case "SAFETYDATA_EARTHQUAKE_HOUSING" -> "EARTHQUAKE_TEMPORARY";
             case "SAFETYDATA_VICTIM_HOUSING" -> "TEMPORARY_HOUSING";
@@ -157,6 +174,15 @@ public class CollectionRecordWriter {
 
     private static String text(Map<String,Object> row,String... keys){
         for(String key:keys){String value=Objects.toString(row.get(key),"");if(!value.isBlank())return value;}return null;
+    }
+    private static String shelterPrefix(String endpoint) {
+        return switch(endpoint){
+            case "SAFETYDATA_EARTHQUAKE_HOUSING" -> "SAFETYDATA:DSSP-IF-20661:";
+            case "SAFETYDATA_VICTIM_HOUSING" -> "SAFETYDATA:DSSP-IF-10945:";
+            case "CIVIL_SHELTER" -> "DATA_GO_KR:CIVIL_SHELTER:";
+            case "SAFETYDATA_EARTHQUAKE_SHELTER" -> "SAFETYDATA:DSSP-IF-10943:";
+            default -> throw new IllegalArgumentException("Unknown shelter source");
+        };
     }
     private Double number(Object value){if(value==null)return null;try{double d=Double.parseDouble(value.toString());return Double.isFinite(d)?d:null;}catch(NumberFormatException e){return null;}}
     private Object canonical(Object value){if(value instanceof Map<?,?> map){var sorted=new TreeMap<String,Object>();map.forEach((k,v)->sorted.put(k.toString(),canonical(v)));return sorted;}if(value instanceof List<?> list)return list.stream().map(this::canonical).toList();return value;}

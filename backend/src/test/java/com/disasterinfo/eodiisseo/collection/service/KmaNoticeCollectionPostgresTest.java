@@ -220,6 +220,48 @@ class KmaNoticeCollectionPostgresTest {
         assertEquals(7,db.count("select sum(calls) from collection_public_call_usage where quota_scope='SAFETYDATA'"));
     }
 
+    @Test void completePlausibleShelterSnapshotWithholdsOnlyMissingFacilitiesOfSameSource() {
+        String endpoint="SAFETYDATA_EARTHQUAKE_SHELTER";
+        UUID source=(UUID)db.one("select source_id from data_source where endpoint_key=?",endpoint).get("source_id");
+        UUID other=(UUID)db.one("select source_id from data_source where endpoint_key='SAFETYDATA_VICTIM_HOUSING'").get("source_id");
+        var writer=new CollectionRecordWriter(db,json,mock(VerifiedIncidentService.class));
+        var now=Instant.parse("2026-12-01T06:00:00Z");
+        var fields=Map.<String,Object>of("VT_ACMDFCLTY_NM","fixture","LA",37.5,"LO",127.0,"USE_SE_CD","1");
+        var rows=java.util.stream.IntStream.range(0,20).mapToObj(i->new CollectedRecord("11:"+i,fields)).toList();
+        var tx=new org.springframework.transaction.support.TransactionTemplate(manager);
+        tx.executeWithoutResult(status->{
+            writer.save(source,endpoint,rows,now);
+            writer.save(other,"SAFETYDATA_VICTIM_HOUSING",rows.subList(19,20),now);
+        });
+        assertThrows(ApiProblem.class,()->writer.requirePlausibleShelterSnapshot(source,UUID.randomUUID(),0));
+        assertThrows(ApiProblem.class,()->writer.requirePlausibleShelterSnapshot(source,UUID.randomUUID(),18));
+        tx.executeWithoutResult(status->{
+            writer.requirePlausibleShelterSnapshot(source,UUID.randomUUID(),19);
+            writer.save(source,endpoint,rows.subList(0,19),now.plusSeconds(1));
+            writer.deactivateMissingShelters(source,endpoint,rows.subList(0,19));
+        });
+        assertEquals(19,db.count("select count(*) from shelter where source_id=? and active",source));
+        assertEquals(1,db.count("select count(*) from shelter where source_id=? and active",other));
+        assertEquals(21,db.count("select count(*) from collection_raw_revision"));
+    }
+
+    @Test void wildfireWithoutRowsRequiresAnExplicitRegionalReceipt() {
+        UUID run=UUID.randomUUID();
+        var now=Instant.parse("2026-12-01T06:00:00Z");
+        db.update("update data_source set active=true where endpoint_key='FOREST_WILDFIRE_RISK'");
+        db.update("""
+                insert into collection_run(run_id,source_id,mode,started_at,finished_at,status,trigger_type)
+                select ?,source_id,'LIVE',?,?,'SUCCESS','MANUAL' from data_source
+                where endpoint_key='FOREST_WILDFIRE_RISK'
+                """,run,now,now);
+        db.update("insert into collection_wildfire_region_receipt values(?,?)",run,"41150");
+        var reader=new WildfireRiskReader(db,json,Clock.fixed(now,ZoneOffset.UTC));
+        assertEquals("NO_VALID_FORECAST",reader.latest("41150").get("dataStatus"));
+        assertEquals("NOT_COLLECTED",reader.latest("51150").get("dataStatus"));
+        db.update("update collection_run set status='FAILED' where run_id=?",run);
+        assertEquals("FAILED",reader.latest("41150").get("dataStatus"));
+    }
+
     @Test void urgentFeedsCommitWhileShelterCommitIsStillOpen() throws Exception {
         String shelter="SAFETYDATA_VICTIM_HOUSING";
         var urgent=List.of("KMA_EARTHQUAKE","KMA_WARNING","SAFETYDATA_DISASTER_MESSAGE");

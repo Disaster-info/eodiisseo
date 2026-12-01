@@ -142,10 +142,10 @@ class GuidanceCollectionPostgresTest {
     }
 
     @Test void archiveSnapshotIsIdempotentAndQuotaSurvivesNewWorker(){
-        String source="MOIS_NATURAL_GUIDANCE_API";
+        String source="MOIS_NATURAL_GUIDANCE_API_01011";
         db.update("update guidance_collection_source set enabled=(source_key=?)",source);
         GuidanceCollectionWorker.Fetch response=(uri,t,e,m)->new OfficialHttp.HeadersReply(200,
-                "{\"header\":{\"resultCode\":\"00\"},\"pageNo\":1,\"totalCount\":1,\"body\":[{\"fixture\":true}]}"
+                "{\"header\":{\"resultCode\":\"00\"},\"pageNo\":1,\"numOfRows\":100,\"totalCount\":1,\"body\":[{\"safety_cate1\":\"01\",\"safety_cate2\":\"01011\",\"actRmks\":\"fixture\"}]}"
                         .getBytes(StandardCharsets.UTF_8),List.of());
         for(int i=0;i<3;i++){
             db.update("update guidance_collection_source set next_attempt_at=now() where source_key=?",source);
@@ -159,8 +159,39 @@ class GuidanceCollectionPostgresTest {
         }
         assertEquals(1,db.count("select count(*) from guidance_api_snapshot"));
         assertEquals(1,db.count("select count(*) from guidance_api_snapshot_page"));
+        assertEquals(1,db.count("select count(*) from guidance_api_normalized_row where review_status='RIGHTS_REVIEW_PENDING'"));
+        assertEquals(2,db.count("select calls from guidance_api_daily_usage where source_key='MOIS_NATURAL_GUIDANCE_API'"));
         assertEquals(0,db.count("select count(*) from guidance_collection_revision where source_key=?",source));
         assertEquals("MOIS_DAILY_LIMIT",db.one("select last_error from guidance_collection_source where source_key=?",source).get("last_error"));
+    }
+
+    @Test void categoryFailureDoesNotReplaceItsLastSnapshotOrBlockOtherCategories(){
+        db.update("update guidance_collection_source set enabled=source_key like 'MOIS_NATURAL_GUIDANCE_API_01%'");
+        var failed=new java.util.concurrent.atomic.AtomicBoolean();
+        GuidanceCollectionWorker.Fetch reply=(uri,t,e,m)->{
+            String actual=uri.getQuery().replaceFirst(".*safety_cate=","");
+            String responseCategory=failed.get()&&actual.equals("01002")?"01003":actual;
+            String body="""
+                    {"header":{"resultCode":"00"},"pageNo":1,"numOfRows":100,"totalCount":1,
+                     "body":[{"safety_cate1":"01","safety_cate2":"%s","actRmks":"fixture"}]}
+                    """.formatted(responseCategory);
+            return new OfficialHttp.HeadersReply(200,body.getBytes(StandardCharsets.UTF_8),List.of());
+        };
+        try(var worker=worker(reply)){
+            org.springframework.test.util.ReflectionTestUtils.setField(worker,"environment",
+                    new org.springframework.mock.env.MockEnvironment().withProperty("SAFETYDATA_NATURAL_GUIDANCE_KEY","fixture"));
+            worker.poll();
+            assertEquals(3,db.count("select count(*) from guidance_api_snapshot"));
+            var before=db.one("select body_sha256 from guidance_collection_source where source_key='MOIS_NATURAL_GUIDANCE_API_01002'");
+            failed.set(true);
+            db.update("update guidance_collection_source set next_attempt_at=now() where enabled");
+            worker.poll();
+            var after=db.one("select body_sha256,last_error from guidance_collection_source where source_key='MOIS_NATURAL_GUIDANCE_API_01002'");
+            assertEquals(before.get("body_sha256"),after.get("body_sha256"));
+            assertEquals("MOIS_CATEGORY_MISMATCH",after.get("last_error"));
+            assertEquals(3,db.count("select count(*) from guidance_api_snapshot"));
+            assertEquals(2,db.count("select count(*) from guidance_collection_source where last_status='NORMALIZED_PENDING_RIGHTS'"));
+        }
     }
 
     private Map<String,Object> state() {

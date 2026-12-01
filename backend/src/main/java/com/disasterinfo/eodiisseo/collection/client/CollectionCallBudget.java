@@ -62,7 +62,7 @@ public class CollectionCallBudget {
 
     private int dailyLimit(String scope) {
         return env.getProperty("COLLECTION_"+scope+"_DAILY_LIMIT",Integer.class,
-                PublicCollectionClient.shelterSource(scope) || PublicCollectionClient.FOREST.equals(scope)
+                PublicCollectionClient.shelterSource(scope) || PublicCollectionClient.FOREST.equals(scope) || "KMA_WEATHER".equals(scope)
                         ? 0 : PublicCollectionClient.KMA_HUB_REGION.equals(scope) ? 1 : 1000);
     }
 

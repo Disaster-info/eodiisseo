@@ -86,7 +86,7 @@ public class PublicCollectionClient implements CollectionClient {
         int reserve = env.getProperty("COLLECTION_SAFETYDATA_MESSAGE_RESERVE",Integer.class,0);
         return reserve > 0 && env.getProperty("COLLECTION_SAFETYDATA_DAILY_LIMIT",Integer.class,0) > reserve;
     }
-    private List<String> forestRegions() {
+    public List<String> forestRegions() {
         String configured=env.getProperty("COLLECTION_FOREST_REGION_CODES","").strip();
         if (configured.isEmpty()) return List.of();
         var regions=Arrays.stream(configured.split(",",-1)).map(String::strip).distinct().toList();

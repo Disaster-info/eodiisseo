@@ -23,6 +23,15 @@ public class KmaWeatherProvider implements WeatherProvider {
     private static final DateTimeFormatter TIME=DateTimeFormatter.ofPattern("HHmm");
     private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(KmaWeatherProvider.class);
     private final RestClient client;private final String key;private final String baseUrl;
+    private com.disasterinfo.eodiisseo.collection.client.CollectionCallBudget budget;
+    private String quotaScope;
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureBudget(com.disasterinfo.eodiisseo.collection.client.CollectionCallBudget budget,
+                         @Value("${WEATHER_QUOTA_SCOPE:}") String scope) {
+        if(!Set.of("","KMA","KMA_WEATHER").contains(scope))throw new IllegalArgumentException("Invalid weather quota scope");
+        this.budget=budget;
+        this.quotaScope=scope;
+    }
     @org.springframework.beans.factory.annotation.Autowired
     public KmaWeatherProvider(@Value("${KMA_SERVICE_KEY:}") String overrideKey,
         @Value("${DATA_GO_KR_SERVICE_KEY:}") String fallbackKey,
@@ -86,6 +95,7 @@ public class KmaWeatherProvider implements WeatherProvider {
         return new WeatherObservation(temperature,code,basis,observed,now,skyAt,raw);
     }
     @SuppressWarnings("unchecked") private List<Map<String,Object>> fetch(String operation,ZonedDateTime base,KmaGrid grid) {
+        if(budget!=null&&!quotaScope.isEmpty())budget.reserve(quotaScope,operation);
         try {
             URI uri=UriComponentsBuilder.fromUriString(baseUrl+"/"+operation).queryParam("serviceKey","{key}")
                 .queryParam("dataType","JSON").queryParam("pageNo",1).queryParam("numOfRows",1000)

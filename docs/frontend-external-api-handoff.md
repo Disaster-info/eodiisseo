@@ -24,6 +24,10 @@
 
 ## 홈 화면 사건 조회, 공식 발표 및 안심그룹
 
+- 대시보드의 추가 `majorDisastersDataStatus`는 사건 수집 근거를 표시한다. `NOT_STARTED`, `FAILED`, `PARTIAL`, `STALE`, `COVERAGE_UNVERIFIED`, `PARTIAL_COVERAGE`, `STALE_OR_UNVERIFIED`, `LATEST`, `VERIFIED_EMPTY`, `UNAVAILABLE`을 처리한다. 전체 재난 범위를 검증할 수 없는 운영 상태에서는 빈 목록이어도 `VERIFIED_EMPTY`를 기대하지 않는다. `officialFeeds`의 각 영역은 독립적으로 표시한다.
+- 공식 지진 발표·특보 상세는 `GET /api/v1/disasters/official-notices/{noticeId}`, 요약은 같은 경로의 `/summary`다. 원본 리비전과 요약 리비전이 일치할 때만 함께 표시한다. 재난문자 목록은 `GET /api/v1/disasters/disaster-messages`, 상세는 뒤에 `/{id}`를 붙인다.
+- `GET /api/v1/disasters/wildfire-risk?regionCode=41150`의 `collectionStatus`는 공급처 최근 실행 상태다. 추가 `dataStatus`는 `NOT_COLLECTED`, `NO_VALID_FORECAST`, `EXPIRED`, `AVAILABLE`, `FAILED`, `RUNNING`, `NOT_STARTED`, `INACTIVE`를 구분한다. 지역별 성공 기록이 없으면 빈 응답으로부터 해당 지역의 위험 부재를 표시할 수 없다. `phase`, `analysisAt`, `validUntil`을 함께 표시한다.
+
 - `GET /api/v1/disasters?status=OCCURRED&page=0&size=100`과 `status=ONGOING`은 검증된 **사건** 목록이다. 한 요청이 실패해도 다른 요청이나 공식 발표의 성공 결과는 각 영역에 표시할 수 있다. HTTP 503, 수집 오류 또는 미검증 범위에서는 전국 경보·주의보 없음 문구를 표시하지 않는다.
 - `GET /api/v1/dashboard`의 `officialFeeds.weatherWarnings`와 `officialFeeds.disasterMessages`에는 각각 기상특보 발표와 재난문자가 들어간다. 상세한 별도 목록은 `GET /api/v1/disasters/official-notices?source=KMA_WARNING`과 기존 재난문자 API를 사용한다. 지진 발표는 같은 경로의 `source=KMA_EARTHQUAKE`를 사용한다. 각 영역의 `dataStatus`와 자료 범위를 함께 표시한다. 특보의 발표·변경·해제, 재난문자 수신지역, 산불 위험예보를 실제 피해 사건 또는 영향지역으로 표시하지 않는다.
 - 안심그룹의 기존 `members/disaster-status` 응답은 `status`와 `locationStatus`를 유지한다. 추가 `impactReason`은 위치 미제공·미공유(`LOCATION_NOT_AVAILABLE`), 위치 오래됨(`LOCATION_STALE`), 수집 미시작·실패·불완전·오래됨(`COLLECTION_NOT_STARTED`, `COLLECTION_FAILED`, `COLLECTION_INCOMPLETE`, `COLLECTION_STALE`), 공식 영향지역 미확보(`OFFICIAL_IMPACT_AREA_UNAVAILABLE`), 판정 범위 미검증(`IMPACT_COVERAGE_UNVERIFIED`)을 구분한다. `INSIDE_AFFECTED_AREA`일 때 사유는 null이다. 범위 완전성이 검증되기 전에는 밖 판정을 내리지 않는다. 밖 판정을 향후 지원하더라도 특정 판정 범위에만 해당한다.

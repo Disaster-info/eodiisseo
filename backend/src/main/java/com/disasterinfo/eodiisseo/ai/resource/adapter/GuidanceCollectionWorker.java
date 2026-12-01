@@ -106,14 +106,15 @@ public class GuidanceCollectionWorker implements AutoCloseable {
     }
 
     private record Claim(String key, UUID token, Map<String,Object> source) {}
+    private static final String MOIS_SOURCE="MOIS_NATURAL_GUIDANCE_API";
 
     private Claim claim() {
         return tx.execute(status -> {
             Instant now = clock.instant();
             var source = db.one("""
-                    select * from guidance_collection_source where enabled and next_attempt_at<=?
+                    select * from guidance_collection_source where enabled and next_attempt_at<=? and source_key<>?
                     order by next_attempt_at,source_key limit 1 for update skip locked
-                    """, now);
+                    """, now,MOIS_SOURCE);
             if (source == null) return null;
             String key = (String) source.get("source_key");
             UUID token = UUID.randomUUID();
@@ -209,12 +210,13 @@ public class GuidanceCollectionWorker implements AutoCloseable {
     }
 
     private void collectMois(Claim claim) {
-        if (!"MOIS_NATURAL_GUIDANCE_API".equals(claim.key())) throw new CollectionFailure("MOIS_SOURCE_INVALID");
+        if (!claim.key().startsWith(MOIS_SOURCE+"_")) throw new CollectionFailure("MOIS_SOURCE_INVALID");
+        String category=claim.key().substring(MOIS_SOURCE.length()+1);
         String key=environment.getProperty("SAFETYDATA_NATURAL_GUIDANCE_KEY","");
-        int limit=environment.getProperty("EODIISSEO_GUIDANCE_MOIS_DAILY_LIMIT",Integer.class,100);
+        int limit=environment.getProperty("EODIISSEO_GUIDANCE_MOIS_DAILY_LIMIT",Integer.class,10);
         if(limit<1)throw new CollectionFailure("MOIS_QUOTA_DISABLED");
         Instant deadline=clock.instant().plus(timeout);
-        var snapshot=MoisGuidanceSnapshot.collect(key,timeout,(uri,ignored,etag,modified)->{
+        var snapshot=MoisGuidanceSnapshot.collect(category,key,timeout,(uri,ignored,etag,modified)->{
             Duration remaining=Duration.between(clock.instant(),deadline);
             if(remaining.toMillis()<1)throw new CollectionFailure("MOIS_SNAPSHOT_TIMEOUT");
             return fetch.get(uri,remaining,null,null);
@@ -224,22 +226,34 @@ public class GuidanceCollectionWorker implements AutoCloseable {
                     insert into guidance_api_daily_usage values(?,?,1)
                     on conflict(source_key,korea_day) do update set calls=guidance_api_daily_usage.calls+1
                     where guidance_api_daily_usage.calls<?
-                    """,claim.key(),day,limit)!=1)throw new CollectionFailure("MOIS_DAILY_LIMIT");
+                    """,MOIS_SOURCE,day,limit)!=1)throw new CollectionFailure("MOIS_DAILY_LIMIT");
         }));
         tx.executeWithoutResult(status->{
             var source=fenced(claim);
             if(source==null)return;
             Instant now=clock.instant();
-            if(db.update("insert into guidance_api_snapshot values(?,?,?,?) on conflict do nothing",
-                    claim.key(),snapshot.hash(),snapshot.count(),now)==1){
-                int page=0;
-                for(byte[] raw:snapshot.pages()){
-                    String hash=OfficialGuidanceImporter.sha(raw);
-                    db.update("insert into guidance_collection_raw values(?,?,?,?) on conflict do nothing",claim.key(),hash,raw,now);
+            boolean inserted=db.update("insert into guidance_api_snapshot values(?,?,?,?) on conflict do nothing",
+                    claim.key(),snapshot.hash(),snapshot.count(),now)==1;
+            int page=0;
+            for(byte[] raw:snapshot.pages()){
+                String hash=OfficialGuidanceImporter.sha(raw);
+                db.update("insert into guidance_collection_raw values(?,?,?,?) on conflict do nothing",claim.key(),hash,raw,now);
+                if(inserted)
                     db.update("insert into guidance_api_snapshot_page values(?,?,?,?)",claim.key(),snapshot.hash(),++page,hash);
+            }
+            if(inserted){
+                for(var row:snapshot.normalized()){
+                    db.update("""
+                            insert into guidance_api_normalized_row(source_key,snapshot_sha256,row_sha256,
+                                 subcategory_code,subcategory_title,guidance_text,content_url) values(?,?,?,?,?,?,?)
+                            """,claim.key(),snapshot.hash(),row.id(),row.subcategory(),row.title(),row.text(),row.url());
                 }
             }
-            confirm(claim.key(),source,"API_ARCHIVED_PENDING_CONTRACT",new OfficialHttp.HeadersReply(200,new byte[0],List.of()));
+            db.update("""
+                    update guidance_collection_source set body_sha256=?,last_raw_sha256=?,
+                       documents_collected=documents_collected+? where source_key=?
+                    """,snapshot.hash(),OfficialGuidanceImporter.sha(snapshot.pages().getFirst()),inserted?1:0,claim.key());
+            confirm(claim.key(),source,"NORMALIZED_PENDING_RIGHTS",new OfficialHttp.HeadersReply(200,new byte[0],List.of()));
         });
     }
 
@@ -291,7 +305,7 @@ public class GuidanceCollectionWorker implements AutoCloseable {
             int failures = ((Number) source.get("consecutive_failures")).intValue();
             Duration interval = Duration.ofSeconds(((Number) source.get("interval_seconds")).longValue());
             Instant next = now.plus(failures < maxRetries ? retry : interval);
-            if ("MOIS_DAILY_LIMIT".equals(code)||"MOIS_RESULT_22".equals(code)) {
+            if (Set.of("MOIS_DAILY_LIMIT","MOIS_RESULT_22","MOIS_HTTP_429").contains(code)) {
                 ZoneId zone=ZoneId.of("Asia/Seoul");
                 next=LocalDate.ofInstant(now,zone).plusDays(1).atStartOfDay(zone).toInstant();
             }

@@ -13,8 +13,14 @@ public record DashboardResponse(
         WeatherStatus weatherStatus,
         List<MajorDisaster> majorDisasters,
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        java.util.Map<String, Object> officialFeeds
+        java.util.Map<String, Object> officialFeeds,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        String majorDisastersDataStatus
 ) {
+    public DashboardResponse(BaseLocation baseLocation, Weather weather, WeatherStatus weatherStatus,
+                             List<MajorDisaster> majorDisasters, java.util.Map<String,Object> officialFeeds) {
+        this(baseLocation,weather,weatherStatus,majorDisasters,officialFeeds,null);
+    }
     public DashboardResponse(BaseLocation baseLocation, Weather weather, WeatherStatus weatherStatus,
                              List<MajorDisaster> majorDisasters) {
         this(baseLocation, weather, weatherStatus, majorDisasters, null);
