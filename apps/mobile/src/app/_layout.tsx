@@ -8,7 +8,7 @@ import * as WebBrowser from 'expo-web-browser';
 import { ActivityIndicator, Platform, Pressable, Text, View, useColorScheme } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
-import { AppThemeProvider, useTheme } from '../components/ui';
+import { AppThemeProvider, DialogHost, useTheme } from '../components/ui';
 import { AppProvider, useApp } from '../store/AppContext';
 
 // 앱 시작: 저장된 로그인 확인이 끝날 때까지 스플래시를 그대로 둠 (끝나면 Navigator 가 숨김). 웹은 아무 일도 하지 않음
@@ -28,7 +28,8 @@ function RootStack() {
   const { theme } = useApp();
   const system = useColorScheme();
   const dark = theme === 'system' ? system === 'dark' : theme === 'dark';
-  return <AppThemeProvider dark={dark}><Navigator dark={dark} /></AppThemeProvider>;
+  // DialogHost: 웹의 확인·알림 대화상자 (화면을 옮겨도 남도록 네비게이터 밖 루트에)
+  return <AppThemeProvider dark={dark}><Navigator dark={dark} /><DialogHost /></AppThemeProvider>;
 }
 
 function Navigator({ dark }: { dark: boolean }) {
@@ -68,6 +69,7 @@ function Navigator({ dark }: { dark: boolean }) {
           <Stack.Protected guard={!needLocation}>
             <Stack.Screen name="disasters/index" />
             <Stack.Screen name="disasters/[id]" />
+            <Stack.Screen name="official/[id]" />
             <Stack.Screen name="route/[id]" />
             {/* 운영자: 개인용 안심그룹은 숨김, 운영 공지는 운영자만 */}
             <Stack.Protected guard={!member?.operator}>

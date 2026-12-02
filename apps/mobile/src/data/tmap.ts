@@ -5,6 +5,10 @@ import { api } from './api';
 // (Expo 는 process.env.EXPO_PUBLIC_* 를 이 모양 그대로 써야 빌드 때 값을 넣어 줌)
 const KEY = process.env.EXPO_PUBLIC_TMAP_MAP_KEY || process.env.EXPO_PUBLIC_TMAP_APP_KEY || '';
 
+// 장소 API 실패 → 사용자 문구 (상태 코드만 그대로 보이지 않게). 장소 API 는 회원당 분당 30회 제한(429)
+const placeError = (status: number) => new Error(status === 429 ? '장소 조회 요청이 너무 많아요. 1분 뒤 다시 시도해 주세요.'
+  : status === 401 ? '로그인이 만료됐어요. 다시 로그인해 주세요.' : `장소 정보를 확인하지 못했어요. 잠시 후 다시 시도해 주세요. (${status})`);
+
 // 장소(POI) 통합 검색
 export type Poi = { id: string; name: string; addr: string; region: string; lat: number; lon: number };
 
@@ -12,7 +16,7 @@ type RawPoi = { id: string; name: string; upperAddrName: string; middleAddrName:
 
 export async function searchPois(keyword: string): Promise<Poi[]> {
   const res = await api(`/api/v1/places/search?${new URLSearchParams({ keyword })}`);
-  if (!res.ok) throw new Error(`TMAP ${res.status}`);
+  if (!res.ok) throw placeError(res.status);
   if (res.status === 204) return [];
   const json = await res.json();
   return ((json ?? []) as RawPoi[]).map(p => ({
@@ -40,7 +44,7 @@ export function distanceKm(a: LatLon, b: LatLon) {
 // TMAP 주소 지오코딩: '서울 강남구' 같은 지역 이름 → 대표 좌표 (구청·시청 부근). 지역만 고른 지정 위치의 경로 출발점
 export async function coordsOf(addr: string): Promise<LatLon> {
   const res = await api(`/api/v1/places/geocode?${new URLSearchParams({ address: addr })}`);
-  if (!res.ok) throw new Error(`TMAP ${res.status}`);
+  if (!res.ok) throw placeError(res.status);
   const c = await res.json() as { latitude?: number; longitude?: number } | undefined;
   const out = { lat: Number(c?.latitude), lon: Number(c?.longitude) };
   if (!validLatLon(out)) throw new Error('지역 좌표를 찾지 못했어요');
@@ -53,16 +57,15 @@ const SIDO: Record<string, string> = {
   세종특별자치시: '세종', 경기도: '경기', 강원특별자치도: '강원', 강원도: '강원', 충청북도: '충북', 충청남도: '충남',
   전북특별자치도: '전북', 전라북도: '전북', 전라남도: '전남', 경상북도: '경북', 경상남도: '경남', 제주특별자치도: '제주',
 };
-// code = 시·군·구 코드 (법정동 코드 앞 5자리 + 00000, 행정안전부 대피소 자료의 ARCD 와 같은 10자리 형식)
-// ponytail: 백엔드 admin_area.area_code 형식이 아직 문서로 확정되지 않음. 등록이 400 이면 이 형식을 백엔드와 맞춰야 함
+// code = 시·군·구 코드 5자리 (법정동 코드 앞 5자리 = 백엔드 admin_area.area_code 의 VWorld SIG_CD 형식, 예: 강남구 11680)
 export async function regionInfoOf({ lat, lon }: LatLon): Promise<{ region: string; code: string }> {
   const q = new URLSearchParams({ latitude: String(lat), longitude: String(lon) });
   const res = await api(`/api/v1/places/reverse-geocode?${q}`);
-  if (!res.ok) throw new Error(`TMAP ${res.status}`);
+  if (!res.ok) throw placeError(res.status);
   const info = await res.json() as { cityDo?: string; guGun?: string; legalDongCode?: string } | undefined;
   if (!info?.cityDo) throw new Error('이 위치의 지역을 확인하지 못했어요.');
   const gu = (info.guGun ?? '').split(' ')[0]; // '수원시 팔달구' → '수원시' (POI 검색과 같은 규칙). 세종시는 구가 없음
-  return { region: `${SIDO[info.cityDo] ?? info.cityDo}${gu ? ` ${gu}` : ''}`, code: info.legalDongCode ? `${info.legalDongCode.slice(0, 5)}00000` : '' };
+  return { region: `${SIDO[info.cityDo] ?? info.cityDo}${gu ? ` ${gu}` : ''}`, code: info.legalDongCode ? info.legalDongCode.slice(0, 5) : '' };
 }
 export const regionOf = async (c: LatLon) => (await regionInfoOf(c)).region;
 

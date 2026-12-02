@@ -15,7 +15,7 @@ export default function ChecklistScreen() {
   const { location, locState } = useApp();
   // 지금 내 기준 위치에서 진행 중인 재난 (위험한 순 첫 번째)
   const disasters = useLoad('active', () => fetchDisasters());
-  const now = locState === 'ok' ? (disasters.data ?? []).filter(d => isActive(d) && sameRegion(d.region, location))
+  const now = locState === 'ok' ? (disasters.data?.list ?? []).filter(d => isActive(d) && sameRegion(d.region, location))
     .sort((a, b) => (a.level ? RANK[a.level] : 3) - (b.level ? RANK[b.level] : 3))[0] : undefined;
   const [chosen, setChosen] = useState<DisasterType | null>(null);
   const type = chosen ?? now?.type ?? '호우';
@@ -30,6 +30,8 @@ export default function ChecklistScreen() {
     if (busy[id]) return;
     setLocal(l => ({ ...l, [id]: on })); setBusy(b => ({ ...b, [id]: true }));
     checkItem(c.id, id, on)
+      // 저장 중 유형을 바꿨다 돌아오면 local 이 비워지고 저장 전 값을 다시 받을 수 있음 → 성공하면 저장된 값으로 다시 맞춤
+      .then(() => setLocal(l => ({ ...l, [id]: on })))
       .catch(e => { setLocal(l => ({ ...l, [id]: !on })); notify('저장하지 못했어요', errText(e)); })
       .finally(() => setBusy(b => ({ ...b, [id]: false })));
   };
@@ -37,7 +39,7 @@ export default function ChecklistScreen() {
 
   return (
     <Page band={64}>
-      <BandTabs label="재난 유형" items={tabs} value={type} onChange={t => { setChosen(t); setLocal({}); }} />
+      <BandTabs label="재난 유형" items={tabs} value={type} onChange={t => { if (t === type) return; setChosen(t); setLocal({}); }} />
       {list.loading && <ActivityIndicator color={C.tabOn} accessibilityLabel="체크리스트를 불러오는 중" />}
       {list.error && (
         <Coupon><Empty icon="cloud-offline-outline" text={`체크리스트를 불러오지 못했어요.\n${list.error}`} />

@@ -8,10 +8,12 @@
 import * as Clipboard from 'expo-clipboard';
 import { router, useIsFocused } from 'expo-router';
 import { ReactNode, createContext, useContext, useEffect, useRef, useState } from 'react';
-import { AccessibilityInfo, ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View, type ScrollViewInstance } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, AppState, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View, type ScrollViewInstance } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Icon, IconName, STALE_MIN, ageMin, freshness, knownImpact, notify, useLayout, useTheme } from '../../components/ui';
-import { fetchDisasters, fetchShelterRoute, fetchWeather, sameRegion, useLoad, useShelters } from '../../data/server';
+import { Icon, IconName, freshness, knownImpact, notify, staleLoc, useLayout, useTheme } from '../../components/ui';
+import { DisasterProblem, disasterProblem, fetchDisasters, fetchShelterRoute, fetchWeather, sameRegion, useLoad, useShelters } from '../../data/server';
+import { FEED_LABEL, Feed, OfficialFeeds, fetchOfficialFeeds } from '../../data/official';
+import { DemoDisaster, demoApi, demoLabel, demoOff, isLive } from '../../data/demo';
 import { Disaster, IMPACT_ICON, Impact, LEVEL_ICON, MAX_RADIUS, TYPE_ICON, WEATHER_ICON, isActive } from '../../data/types';
 import { TmapView } from '../../components/map';
 import { LatLon, Route, coordsOf } from '../../data/tmap';
@@ -57,7 +59,7 @@ let toFirstPage = () => {};
 export const goHomeFirstPage = () => toFirstPage();
 
 export default function HomeScreen() {
-  const { location, locState, isManual, areas, groups, groupsState, reloadGroups, member, basePos, myPos } = useApp();
+  const { location, locState, isManual, areas, areasState, groups, groupsState, reloadGroups, member, basePos, myPos } = useApp();
   const insets = useSafeAreaInsets();
   const { gutter } = useLayout();
   const { dark } = useTheme(); // 1쪽 상태 색은 기기 테마(라이트·다크)를 따름
@@ -77,11 +79,17 @@ export default function HomeScreen() {
   // 1쪽 주인공 = 현재 위치(기준 위치) 지역의 경보·주의보 (위험한 순 첫 번째). 같은 지역의 나머지 재난(정보·등급 없음 포함)은 그 아래 칩
   // 진행 중 재난 (서버). 못 받았으면 '평온'으로 보이지 않게 위치를 모를 때처럼 회색 + 안내
   const disasters = useLoad('active', () => fetchDisasters());
+  // 조회는 됐지만 서버가 '마지막 정상 수집 자료'를 준 경우 = 오래된 자료 → 목록은 보여 주되 '평온'은 단정하지 않음
+  const check = disasters.data?.check ?? null; // 'LATEST' 가 아닌 자료 (오래됨·범위 미확인)
+  const staleData = !!check;
+  const problem: DisasterProblem | null = disasters.error ? disasterProblem(disasters.code) : check;
+  // 공식 발표(지진정보·기상특보·재난문자): 재난 사건과 별개인 전국 자료. 재난 조회가 안 될 때도 원문 확인 경로가 됨
+  const feeds = useLoad('official', fetchOfficialFeeds);
   const known = locState === 'ok';
   const inArea = (d: Disaster) => areas.some(a => sameRegion(d.region, a.region));
   const isHere = (d: Disaster) => known && sameRegion(d.region, location);
   const mine = (d: Disaster) => isHere(d) || inArea(d);
-  const active = (disasters.data ?? []).filter(isActive);
+  const active = (disasters.data?.list ?? []).filter(isActive);
   const severe = (d: Disaster) => d.level === '경보' || d.level === '주의보';
   const here = active.filter(isHere).sort((a, b) => rank(a) - rank(b));
   const top = here[0] && severe(here[0]) ? here[0] : undefined;
@@ -110,7 +118,7 @@ export default function HomeScreen() {
   // 아래로 당겨 새로고침: 재난·날씨·대피소·그룹 위치를 다시 받음
   const refresh = () => {
     setRefreshing(true);
-    Promise.all([disasters.reload(), weather.reload(), sheltersRes.reload(), member?.operator ? null : reloadGroups()]).finally(() => {
+    Promise.all([disasters.reload(), feeds.reload(), weather.reload(), sheltersRes.reload(), member?.operator ? null : reloadGroups()]).finally(() => {
       setRefreshing(false);
       if (focusedRef.current) AccessibilityInfo.announceForAccessibility('재난 정보를 새로고침했어요'); // 다른 화면으로 갔으면 안내하지 않음
     });
@@ -148,6 +156,26 @@ export default function HomeScreen() {
   const focused = useIsFocused();
   const focusedRef = useRef(focused);
   useEffect(() => { focusedRef.current = focused; }, [focused]);
+  // 재난 정보는 처음 한 번만 받으면 새 경보가 나와도 당겨서 새로고침하기 전까지 그대로 → 홈으로 돌아올 때와 보고 있는 동안 1분마다 다시 받음
+  // 받는 중이면 새로 시작하지 않음 (조회가 1분보다 오래 걸려도 결과가 버려지지 않게). 앱이 앞으로 돌아오면 바로 다시 받음
+  const reloadDisasters = disasters.reload, reloadFeeds = feeds.reload;
+  const disastersBusy = useRef(false);
+  disastersBusy.current ||= disasters.loading; // 처음 조회 중
+  const seenFocus = useRef(false);
+  useEffect(() => {
+    if (!focused) return;
+    const again = () => {
+      if (disastersBusy.current || AppState.currentState !== 'active') return;
+      disastersBusy.current = true;
+      Promise.all([reloadDisasters(), reloadFeeds()]).finally(() => { disastersBusy.current = false; });
+    };
+    if (seenFocus.current) again(); // 처음 열 때는 useLoad 가 이미 받음
+    seenFocus.current = true;
+    const timer = setInterval(again, 60_000);
+    const sub = AppState.addEventListener('change', st => { if (st === 'active') again(); });
+    return () => { clearInterval(timer); sub.remove(); };
+  }, [focused, reloadDisasters, reloadFeeds]);
+  useEffect(() => { if (!disasters.loading) disastersBusy.current = false; }, [disasters.loading]);
   useEffect(() => {
     toFirstPage = () => {
       if (!focusedRef.current) return; // 누르는 순간 홈이 아니었음 = 다른 탭에서 돌아옴
@@ -160,8 +188,14 @@ export default function HomeScreen() {
   // 1쪽 바탕: 현재 위치 경보 = 빨강, 주의보 = 노랑, 없음 = 초록
   // 기준 위치를 모르면(확인 중·실패) 안전으로 판정하지 않음 → 회색 바탕 + 위치 설정 안내
   const unsureHere = !top && known && !!disasters.data && unsure.length > 0;
-  const unknownLoc = !top && (locState !== 'ok' || !disasters.data || unsureHere);
-  const loadFail = !top && known && !!disasters.error; // 위치는 알지만 재난 정보를 못 받음
+  // 오래된 자료(staleData)도 '평온' 대신 회색 + 확인 불가 안내
+  const unknownLoc = !top && (locState !== 'ok' || !disasters.data || unsureHere || staleData);
+  const loadFail = !top && known && !!problem && !unsureHere; // 위치는 알지만 재난 정보를 확인할 수 없음 (실패·범위 미확인·오래됨)
+  const PROBLEM_TEXT: Record<DisasterProblem, { tag: string; hero: string }> = {
+    failed: { tag: '재난 정보 확인 불가', hero: '재난 정보를\n받지 못했어요' },
+    unverified: { tag: '수집 범위 미확인', hero: '재난 정보 범위를\n확인하지 못했어요' },
+    stale: { tag: '최신 자료 아님', hero: '재난 정보가\n최신이 아니에요' },
+  };
   const level = top?.level === '경보' ? '경보' : top ? '주의보' : '안전';
   const field = unknownLoc ? UNKNOWN_FIELD[dark ? 'dark' : 'light'] : NOW_FIELD[dark ? 'dark' : 'light'][level];
   // 1쪽 글자 톤: 라이트 노랑 = 어두운 글자, 라이트 빨강·초록 = 밝은 글자, 다크 = 한 톤 낮춘 밝은 글자
@@ -182,8 +216,10 @@ export default function HomeScreen() {
     setCopied(true);
   };
 
+  // 시연용 모의 재난 배너 (실제 재난 목록과 별개). 배너가 있으면 배너가 위쪽 안전 영역을 차지
+  const demo = useDemo(focused);
   // 오른쪽은 쪽 표시 자리만큼 더 띄움
-  const pad = { paddingTop: insets.top + 8, paddingLeft: gutter, paddingRight: gutter + 10, paddingBottom: 14 };
+  const pad = { paddingTop: (demo ? 0 : insets.top) + 8, paddingLeft: gutter, paddingRight: gutter + 10, paddingBottom: 14 };
 
   const pageViews: Record<string, ReactNode> = {
     // ── 1쪽: 지금 상황 (현재 위치 경보·주의보 우선) ──
@@ -211,7 +247,12 @@ export default function HomeScreen() {
         {w ? (
           <View style={{ marginTop: 6 }}>
             {!!tip && <Text style={p.body} lineBreakStrategyIOS="hangul-word">{tip}</Text>}
-            <Text style={p.small}>날씨 · {region} · {w.at} 기준{w.stale ? ' · 최신 자료 아님' : ''}</Text>
+            {/* 기온 = 실황 관측 시각, 하늘상태 = 실황·예보(기준 시각)·미확인을 따로 (서버 상태를 고치지 않음) */}
+            <Text style={p.small}>
+              날씨 · {region} · 기온 관측 {w.at}
+              {w.sky === 'FORECAST' ? ` · 하늘상태 예보${w.skyAt ? ` ${w.skyAt} 기준` : ''}${w.skyIssuedAt ? `(${w.skyIssuedAt} 발표)` : ''}` : w.sky === 'OBSERVATION' ? ' · 하늘상태 관측' : ' · 하늘상태 미확인'}
+              {w.stale ? ' · 최신 자료 아님' : ''}
+            </Text>
           </View>
         ) : (
           <View style={[p.row, { marginTop: 6 }]}>
@@ -262,18 +303,19 @@ export default function HomeScreen() {
                   {`${unsure.map(d => `${d.type}${d.level ?? ''}`).slice(0, 3).join(', ')}${unsure.length > 3 ? ' 외' : ''} — 발령 지역을 확인하지 못해 ${location}이 포함되는지 판단하지 않았어요. 눌러서 원문을 확인하세요.`}
                 </Text>
               </Pressable>
-              ) : loadFail || (known && !disasters.data) ? (
+              ) : (loadFail && problem) || (known && !disasters.data) ? (
               <Pressable onPress={() => disasters.reload()} accessibilityRole="button" disabled={!loadFail}
-                accessibilityLabel={loadFail ? '재난 정보를 불러오지 못했어요. 다시 시도' : '재난 정보를 불러오는 중이에요'} style={({ pressed }) => pressed && p.pressed}>
+                accessibilityLabel={loadFail && problem ? `${PROBLEM_TEXT[problem].tag}. 다시 시도` : '재난 정보를 불러오는 중이에요'} style={({ pressed }) => pressed && p.pressed}>
                 <View style={[p.row, { gap: 4, alignSelf: 'flex-start', backgroundColor: c.ink, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3 }]}>
-                  <Icon name={loadFail ? 'cloud-offline' : 'sync'} size={16} color={field.bg} />
-                  <Text style={{ color: field.bg, fontWeight: '900', fontSize: 14 }}>{loadFail ? '재난 정보 확인 불가' : '재난 정보 확인 중'}</Text>
+                  <Icon name={!loadFail ? 'sync' : problem === 'stale' ? 'time' : problem === 'unverified' ? 'help-circle' : 'cloud-offline'} size={16} color={field.bg} />
+                  <Text style={{ color: field.bg, fontWeight: '900', fontSize: 14 }}>{loadFail && problem ? PROBLEM_TEXT[problem].tag : '재난 정보 확인 중'}</Text>
                 </View>
                 <Text style={[p.hero, { fontSize: 40, lineHeight: 46 }]} maxFontSizeMultiplier={1.25}>
-                  {loadFail ? '재난 정보를\n받지 못했어요' : '재난 정보를\n확인하고 있어요'}
+                  {loadFail && problem ? PROBLEM_TEXT[problem].hero : '재난 정보를\n확인하고 있어요'}
                 </Text>
                 <Text style={[p.body, { marginTop: 6 }]} lineBreakStrategyIOS="hangul-word">
-                  {loadFail ? '눌러서 다시 시도하세요. 확인되기 전까지는 안전 여부를 판단하지 않아요. 공식 재난문자와 방송 안내를 함께 확인하세요.' : '잠시만 기다려 주세요.'}
+                  {!loadFail ? '잠시만 기다려 주세요.'
+                    : `${disasters.error ?? '마지막으로 수집된 자료만 있어요.'} 눌러서 다시 확인하세요. 확인되기 전까지는 안전 여부를 판단하지 않아요. 아래 공식 발표와 재난문자·방송 안내를 함께 확인하세요.`}
                 </Text>
               </Pressable>
               ) : (
@@ -348,12 +390,20 @@ export default function HomeScreen() {
               <Text style={p.b}>외 {areaAlerts.length - 2}건 더 보기</Text>
             </Pressable>
           )}
-          {areaAlerts.length === 0 && (others.length === 0 ? (
+          {/* 재난 정보를 받는 중·실패·오래된 자료면 빈 목록을 '경보 없음'으로 보이지 않게 (위 상황판과 같은 원칙) */}
+          {(!disasters.data || staleData) && others.length > 0 && (
+            <View style={[p.row, { minHeight: 48 }]} accessible>
+              <Icon name={problem ? 'cloud-offline-outline' : 'sync'} size={22} color={c.ink} />
+              <Text style={[p.body, { flex: 1 }]}>{problem ? `관심지역의 재난 정보를 확인하지 못했어요 (${PROBLEM_TEXT[problem].tag}). 공식 재난문자·방송 안내를 함께 확인하세요.` : '관심지역의 재난 정보를 확인하고 있어요'}</Text>
+            </View>
+          )}
+          {areasState === 'error' && others.length === 0 && <Text style={p.small}>관심지역 목록을 불러오지 못했어요. 내정보 › 관심지역에서 다시 확인하세요.</Text>}
+          {areaAlerts.length === 0 && areasState !== 'error' && (others.length === 0 ? (
             <Pressable onPress={() => router.push('/areas')} accessibilityRole="button" style={({ pressed }) => [p.row, { minHeight: 48 }, pressed && p.pressed]}>
               <Icon name="add-circle-outline" size={22} color={c.ink} />
               <Text style={[p.body, { flex: 1 }]}>관심지역을 추가하면 경보·주의보를 여기서 함께 볼 수 있어요</Text>
             </Pressable>
-          ) : (
+          ) : !disasters.data || staleData ? null : (
             <View style={[p.row, { minHeight: 48 }]} accessible>
               <Icon name="shield-checkmark" size={24} color={c.ink} />
               <View style={{ flex: 1 }}>
@@ -365,8 +415,10 @@ export default function HomeScreen() {
           ))}
           <View style={[p.row, { flexWrap: 'wrap', gap: 6, marginTop: 8 }]}>
             {!ops && totalHits > 0 && <SmallTag text={`가족 ${totalHits}명 영향지역`} hit onPress={() => go(nextOf('대피소'))} />}
-            <SmallTag text={`다른 지역 ${elsewhere.length}건`} onPress={() => router.push('/disasters')} />
+            {/* 재난 정보를 못 받았으면 '0건'이라고 단정하지 않음 */}
+            <SmallTag text={disasters.data && !staleData ? `다른 지역 ${elsewhere.length}건` : '다른 지역 재난 목록'} onPress={() => router.push('/disasters')} />
           </View>
+          <OfficialRows feeds={feeds.data} error={feeds.error} loading={feeds.loading} />
         </NextCard>
       </Field>
     ),
@@ -512,25 +564,29 @@ export default function HomeScreen() {
         ) : (
           <>
             <Text style={[st.hero, { fontSize: 40, lineHeight: 46, marginTop: 16 }]} maxFontSizeMultiplier={1.25} accessibilityRole="header">
-              {hits ? <><Text style={{ color: HIT }}>{hits}명</Text>이{'\n'}영향지역 안</> : <>영향지역 안에{'\n'}있는 사람이 없어요</>}
+              {/* 서버는 '영향지역 밖'을 확정하지 않음 → 판단 불가가 있으면 '없음'이 아니라 '포함으로 확인된 사람 없음' */}
+              {hits ? <><Text style={{ color: HIT }}>{hits}명</Text>이{'\n'}영향지역 안</> : unknown ? <>영향지역 포함으로{'\n'}확인된 사람은 없어요</> : <>영향지역 안에{'\n'}있는 사람이 없어요</>}
             </Text>
-            <Text style={[st.body, { marginTop: 6 }]}>{unknown ? `${unknown}명은 위치를 확인할 수 없어요` : '모든 구성원의 위치를 확인했어요'}</Text>
+            <Text style={[st.body, { marginTop: 6 }]}>
+              {g?.impactNote ? `${g.impactNote} ` : ''}
+              {unknown ? `${unknown}명은 판단 불가 · 안전하다는 뜻이 아니에요` : '모든 구성원의 영향 여부를 확인했어요'}
+            </Text>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 14 }}>
               {sorted.slice(0, TILE_MAX).map(m => {
                 const k = knownImpact(m);
-                const old = (ageMin(m.updatedAt) ?? 0) > STALE_MIN;
+                const old = staleLoc(m);
                 const hit = k === '영향지역 포함';
                 const vague = k === '판단 불가' || k === '위치정보 미제공';
                 return (
                   <Pressable key={m.id} onPress={() => router.push(`/groups/${g.id}`)} accessibilityRole="button"
-                    accessibilityLabel={`${m.name} ${k}${m.sharing ? `, ${freshness(m.updatedAt)}` : ', 위치 공유 안 함'}. 그룹 자세히`}
+                    accessibilityLabel={`${m.name} ${k}${m.impactWhy ? `, ${m.impactWhy}` : ''}${m.sharing ? `, ${freshness(m.updatedAt, m.loc)}` : m.loc === '확인 불가' ? ', 위치 상태 확인 불가' : ', 위치 공유 안 함'}. 그룹 자세히`}
                     style={({ pressed }) => [st.tile, hit && { backgroundColor: 'rgba(214,59,48,0.22)', borderColor: 'rgba(255,156,146,0.6)' },
                       vague && { borderStyle: 'dashed' }, pressed && st.pressed]}>
                     <View style={st.row}>
                       <Text style={[st.h3, { flex: 1 }]} numberOfLines={1}>{m.name}</Text>
                       {m.admin && <Icon name="ribbon" size={16} color="#F2C230" accessibilityLabel="관리자" />}
                     </View>
-                    <Text style={st.small} numberOfLines={1}>{m.sharing ? freshness(m.updatedAt) : '위치 공유 안 함'}</Text>
+                    <Text style={st.small} numberOfLines={1}>{m.sharing ? freshness(m.updatedAt, m.loc) : m.loc === '확인 불가' ? '위치 상태 확인 불가' : '위치 공유 안 함'}</Text>
                     <View style={[st.row, { gap: 4, marginTop: 2 }]}>
                       <Icon name={IMPACT_ICON[k]} size={14} color={hit ? HIT : SOFT} />
                       <Text style={[st.b, { fontSize: 14, color: hit ? HIT : SOFT, flexShrink: 1 }]} numberOfLines={1}>{old && m.sharing ? '오래된 위치 · 확인 필요' : k}</Text>
@@ -556,7 +612,9 @@ export default function HomeScreen() {
   };
 
   return (
-    <View style={{ flex: 1, backgroundColor: FIELD.family.bg }} onLayout={e => setH(e.nativeEvent.layout.height)}>
+    <View style={{ flex: 1, backgroundColor: FIELD.family.bg }}>
+      {demo && <DemoBanner d={demo} top={insets.top} />}
+      <View style={{ flex: 1 }} onLayout={e => setH(e.nativeEvent.layout.height)}>
       {h > 0 && (
         <ScrollView ref={ref} pagingEnabled snapToInterval={h} decelerationRate="fast" disableIntervalMomentum showsVerticalScrollIndicator={false}
           scrollEventThrottle={32} onScroll={e => setPage(Math.round(e.nativeEvent.contentOffset.y / h))}
@@ -565,7 +623,7 @@ export default function HomeScreen() {
         </ScrollView>
       )}
       {/* 쪽 표시 (누르면 그 쪽으로) */}
-      <View style={{ position: 'absolute', right: 4, top: insets.top + 132, gap: 2 }}>
+      <View style={{ position: 'absolute', right: 4, top: (demo ? 0 : insets.top) + 132, gap: 2 }}>
         {pages.map((p, i) => (
           <Pressable key={p} onPress={() => go(i)} hitSlop={{ left: 12, right: 6 }} accessibilityRole="button" accessibilityLabel={`${i + 1}쪽 ${p}로 이동`}
             accessibilityState={{ selected: i === page }} style={{ paddingVertical: 3, paddingHorizontal: 6 }}>
@@ -573,6 +631,53 @@ export default function HomeScreen() {
           </Pressable>
         ))}
       </View>
+      </View>
+    </View>
+  );
+}
+
+/**
+ * 진행 중인 모의 재난 (로그인 사용자 시연 홈). 화면을 보는 동안 30초마다·앱으로 돌아올 때 다시 받고, 만료 시각이 지나면 바로 숨김
+ * 404(모의 재난 기능이 꺼진 서버)·null·만료 = 배너 없음. 일시적인 조회 실패는 마지막 값을 유지 (만료되면 숨김)
+ */
+function useDemo(focused: boolean): DemoDisaster | null {
+  const [demo, setDemo] = useState<DemoDisaster | null>(null);
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!focused) return;
+    // 정기 조회·앱 복귀 조회가 겹치면 늦게 온 이전 응답이 최신 상태(예: 종료 후 null)를 덮지 않게 마지막 요청만 반영
+    let alive = true, seq = 0;
+    const load = () => {
+      const my = ++seq;
+      demoApi.active().then(d => { if (alive && my === seq) setDemo(d); }, e => { if (alive && my === seq && demoOff(e)) setDemo(null); });
+    };
+    load();
+    const timer = setInterval(load, 30_000);
+    const sub = AppState.addEventListener('change', st => { if (st === 'active') load(); });
+    return () => { alive = false; clearInterval(timer); sub.remove(); };
+  }, [focused]);
+  // 만료 시각에 다시 그려 배너를 내림
+  useEffect(() => {
+    if (!demo) return;
+    const t = setTimeout(() => setTick(n => n + 1), Math.max(0, demo.expiresAt - Date.now()) + 500);
+    return () => clearTimeout(t);
+  }, [demo]);
+  return isLive(demo) ? demo : null;
+}
+
+// '테스트 재난 · 실제 상황 아님' 배너: 실제 경보와 헷갈리지 않게 노란 줄무늬 띠 + 문구를 맨 앞에
+function DemoBanner({ d, top }: { d: DemoDisaster; top: number }) {
+  const until = new Date(d.expiresAt).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+  return (
+    <View accessible accessibilityRole="summary" accessibilityLabel={`테스트 재난, 실제 상황 아님. 모의 ${demoLabel(d.type)}, 대상 지역 ${d.regionName}, ${until}까지`}
+      style={{ paddingTop: top + 6, paddingBottom: 8, paddingHorizontal: 16, backgroundColor: '#F2C230', borderBottomWidth: 3, borderBottomColor: '#0D1428' }}>
+      <View style={[st.row, { gap: 6 }]}>
+        <Icon name="flask" size={18} color="#0D1428" />
+        <Text style={{ color: '#0D1428', fontWeight: '900', fontSize: 15 }} maxFontSizeMultiplier={1.3}>테스트 재난 · 실제 상황 아님</Text>
+      </View>
+      <Text style={{ color: '#0D1428', fontSize: 14, fontWeight: '700', marginTop: 2 }} numberOfLines={2} maxFontSizeMultiplier={1.3}>
+        모의 {demoLabel(d.type)} · {d.regionName} · {until}까지
+      </Text>
     </View>
   );
 }
@@ -631,6 +736,57 @@ function DarkChip({ text, on, icon, label, onPress }: { text: string; on: boolea
 }
 
 // 아래 카드의 작은 바로가기 (가족 영향 · 다른 지역 수)
+// 1쪽 아래 카드의 '공식 발표 · 전국' 줄: 기상특보·지진정보·재난문자 최신 1건 + 출처별 상태 (재난 사건과 구분)
+// 상태가 최신이 아니면 그 상태를 그대로 보여 줌. 최신인데 발표가 없을 때만 '발표 없음'
+const FEED_ROWS = [
+  { key: 'warnings', label: '기상특보', icon: 'megaphone-outline', view: 'warning' },
+  { key: 'earthquakes', label: '지진정보', icon: 'pulse', view: 'earthquake' },
+  { key: 'messages', label: '재난문자', icon: 'chatbox-ellipses-outline', view: 'message' },
+] as const satisfies readonly { key: keyof OfficialFeeds; label: string; icon: IconName; view: string }[];
+function OfficialRows({ feeds, error, loading }: { feeds?: OfficialFeeds | 'unsupported'; error?: string; loading: boolean }) {
+  const t = useContext(ToneCtx);
+  const head = (
+    <View style={[st.row, { marginTop: 10, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: t.line }]}>
+      <Icon name="document-text-outline" size={14} color={t.soft} />
+      <Text style={{ color: t.soft, fontSize: 13, fontWeight: '700', flex: 1 }} accessibilityRole="header">공식 발표 · 전국</Text>
+    </View>
+  );
+  if (loading || error || !feeds || feeds === 'unsupported') return (
+    <>{head}<Text style={{ color: t.soft, fontSize: 13, marginTop: 4 }}>
+      {loading ? '공식 발표를 불러오는 중…' : feeds === 'unsupported' ? '이 서버에서는 공식 발표를 아직 제공하지 않아요.' : `공식 발표를 불러오지 못했어요. ${error ?? ''}`}
+    </Text></>
+  );
+  return (
+    <>
+      {head}
+      {/* 재난 '사건' 수집 근거 (대시보드 majorDisastersDataStatus). 공식 발표와 따로 보여 줌 */}
+      {feeds.major && (
+        <Pressable onPress={() => router.push('/disasters?view=incident')} accessibilityRole="button"
+          accessibilityLabel={`재난 사건 수집 상태 ${feeds.major.label}. 목록 보기`} style={({ pressed }) => [st.row, { minHeight: 40, gap: 8 }, pressed && st.pressed]}>
+          <Icon name="alert-circle-outline" size={16} color={t.ink} />
+          <Text style={{ color: t.ink, fontSize: 13, fontWeight: '800', width: 56 }}>재난 사건</Text>
+          <Text style={{ color: feeds.major.state === 'latest' ? t.ink : t.soft, fontSize: 13, flex: 1 }} numberOfLines={1}>수집 상태 · {feeds.major.label}</Text>
+        </Pressable>
+      )}
+      {FEED_ROWS.map(r => {
+        const f: Feed = feeds[r.key];
+        const top = f.items[0];
+        const state = f.state === 'latest' ? '' : ` · ${FEED_LABEL[f.state]}`;
+        const text = top ? `${top.at} ${top.title}` : f.state === 'latest' ? '최근 발표 없음' : '확인할 수 있는 발표 없음';
+        return (
+          <Pressable key={r.key} onPress={() => router.push(`/disasters?view=${r.view}`)} accessibilityRole="button"
+            accessibilityLabel={`${r.label}${state}. ${text}. 목록 보기`} style={({ pressed }) => [st.row, { minHeight: 40, gap: 8 }, pressed && st.pressed]}>
+            <Icon name={r.icon} size={16} color={t.ink} />
+            <Text style={{ color: t.ink, fontSize: 13, fontWeight: '800', width: 56 }}>{r.label}</Text>
+            <Text style={{ color: f.state === 'latest' ? t.ink : t.soft, fontSize: 13, flex: 1 }} numberOfLines={1}>{text}</Text>
+            {f.state !== 'latest' && <Text style={{ color: t.ink, fontSize: 12, fontWeight: '800' }}>{FEED_LABEL[f.state]}</Text>}
+          </Pressable>
+        );
+      })}
+    </>
+  );
+}
+
 function SmallTag({ text, hit, onPress }: { text: string; hit?: boolean; onPress: () => void }) {
   const t = useContext(ToneCtx);
   const color = hit && t.ink !== LIGHT_TONE.ink ? HIT : t.ink; // 어두운 카드 위에서만 분홍 강조 (노란 쪽 밝은 카드 위는 글자색)
