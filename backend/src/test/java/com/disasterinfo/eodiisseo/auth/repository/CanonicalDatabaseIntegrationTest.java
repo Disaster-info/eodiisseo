@@ -135,6 +135,84 @@ class CanonicalDatabaseIntegrationTest {
         assertNotNull(service.errors(null,null,null,0,20,"LIVE").get("errorLogs"));
         assertEquals(503,assertThrows(ApiProblem.class,()->service.refresh(member(),null,"LIVE")).status());
     }
+
+    @Test @SuppressWarnings("unchecked") void demoImpactIsReadOnlyAndUsesOneSnapshotWithPostgisBoundaries() {
+        var time=mock(Clock.class);
+        var now=Instant.parse("2026-12-02T00:00:00Z");
+        when(time.instant()).thenReturn(now);
+        UUID actor=member(), outside=member(), edge=member(), hidden=member(), missing=member(), stale=member();
+        var repo=spy(new GroupRepository(db));
+        var service=new GroupService(repo,time,300);
+        UUID group=(UUID)tx.execute(s->service.create(actor,"demo fixture",null)).get("groupId");
+        db.update("update group_member set location_sharing_enabled=true where group_id=? and member_id=?",group,actor);
+        for(UUID id:List.of(outside,edge,hidden,missing,stale))
+            db.update("insert into group_member values(?,?,'MEMBER',true,?)",group,id,now);
+        for(UUID id:List.of(actor,outside,edge,hidden,missing,stale))
+            db.update("insert into member_location_consent values(?,?,?)",id,!id.equals(hidden),now);
+        db.update("""
+                insert into member_location values
+                  (?,'GPS',ST_SetSRID(ST_MakePoint(126.5,37.5),4326)::geography,?),
+                  (?,'GPS',ST_SetSRID(ST_MakePoint(128,37.5),4326)::geography,?),
+                  (?,'GPS',ST_SetSRID(ST_MakePoint(126,37.5),4326)::geography,?),
+                  (?,'GPS',ST_SetSRID(ST_MakePoint(126.5,37.5),4326)::geography,?),
+                  (?,'GPS',ST_SetSRID(ST_MakePoint(126.5,37.5),4326)::geography,?)
+                """,actor,now,outside,now,edge,now,hidden,now,stale,now.minusSeconds(301));
+        String region="demo-audit";
+        db.update("""
+                insert into admin_area(area_code,name,level,active,boundary) values
+                (?,'demo fixture','SIGUNGU',true,ST_GeomFromText('MULTIPOLYGON(((126 37,127 37,127 38,126 38,126 37)))',4326))
+                """,region);
+        var before=service.impacts(actor,group);
+        var realCount=db.count("select count(*) from disaster");
+        var realLinks=db.count("select count(*) from disaster_area");
+        var demo=spy(new com.disasterinfo.eodiisseo.demo.DemoDisasterService(
+                new com.disasterinfo.eodiisseo.area.repository.AreaRepository(db),time));
+        org.springframework.test.util.ReflectionTestUtils.setField(service,"demos",demo);
+        var request=new com.disasterinfo.eodiisseo.demo.DemoDisasterController.StartRequest(
+                com.disasterinfo.eodiisseo.demo.DemoDisasterController.Type.EARTHQUAKE,region);
+        var created=demo.start(request);
+        var rows=(List<Map<String,Object>>)service.impacts(actor,group).get("members");
+        var expected=Map.of(actor,"INSIDE_DEMO_AREA",outside,"OUTSIDE_DEMO_AREA",edge,"INSIDE_DEMO_AREA",
+                hidden,"LOCATION_UNAVAILABLE",missing,"LOCATION_UNAVAILABLE",stale,"LOCATION_STALE");
+        for(var row:rows) {
+            var impact=(Map<String,Object>)row.get("demoImpact");
+            assertEquals(expected.get(row.get("memberId")),impact.get("status"));
+            assertEquals(created.demoId(),impact.get("demoId"));
+            row.remove("demoImpact");
+        }
+        assertEquals(before,Map.of("members",rows));
+        verify(demo,times(1)).snapshot();
+        verify(repo,times(3)).demoAreaCovers(eq(region),anyDouble(),anyDouble());
+        assertEquals(403,assertThrows(ApiProblem.class,()->service.impacts(member(),group)).status());
+        db.update("update admin_area set boundary=null where area_code=?",region);
+        rows=(List<Map<String,Object>>)service.impacts(actor,group).get("members");
+        assertEquals(3,rows.stream().map(row->(Map<String,Object>)row.get("demoImpact"))
+                .filter(impact->"AREA_UNKNOWN".equals(impact.get("status"))).count());
+        tx.executeWithoutResult(s->{
+            // Simulate a malformed boundary in a temporary table without changing the canonical constraints.
+            db.update("create temporary table admin_area(area_code text,active boolean,level text,boundary geometry) on commit drop");
+            db.update("""
+                    insert into admin_area values(? ,true,'SIGUNGU',
+                    ST_GeomFromText('MULTIPOLYGON(((126 37,127 38,127 37,126 38,126 37)))',4326))
+                    """,region);
+            assertNull(repo.demoAreaCovers(region,126.5,37.5));
+        });
+        demo.stop(created.demoId());
+        assertDemoCleared(service.impacts(actor,group));
+        var second=demo.start(request);
+        when(time.instant()).thenReturn(second.expiresAt());
+        assertDemoCleared(service.impacts(actor,group));
+        assertEquals(realCount,db.count("select count(*) from disaster"));
+        assertEquals(realLinks,db.count("select count(*) from disaster_area"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void assertDemoCleared(Map<String,Object> result) {
+        for(var row:(List<Map<String,Object>>)result.get("members")) {
+            assertTrue(row.containsKey("demoImpact"));
+            assertNull(row.get("demoImpact"));
+        }
+    }
     @Test void weatherDatabaseCacheAndFailureFallbackRemainOwnedByWeather(){
         Instant now=Instant.now();AtomicInteger calls=new AtomicInteger();
         WeatherProvider provider=(grid,time)->{calls.incrementAndGet();return new WeatherObservation(new BigDecimal("18.2"),"SUNNY","FORECAST",now.minusSeconds(60),now,now,Map.of("T1H","18.2"));};

@@ -124,6 +124,16 @@ public class GroupRepository {
                 """);
     }
 
+    public Boolean demoAreaCovers(String regionCode,double longitude,double latitude) {
+        var result=db.one("""
+                select case when boundary is not null and ST_SRID(boundary)=4326
+                       and not ST_IsEmpty(boundary) and ST_IsValid(boundary)
+                       then ST_Covers(boundary, ST_SetSRID(ST_MakePoint(?,?),4326)) end as included
+                from admin_area where area_code=? and active and level='SIGUNGU'
+                """,longitude,latitude,regionCode);
+        return result==null?null:(Boolean)result.get("included");
+    }
+
     public Map<String,Object> lockGroup(UUID group) {
         return db.one("select group_id from safety_group where group_id=? for update",group);
     }
