@@ -13,6 +13,14 @@ public class AreaRepository {
     public void lock(UUID member){db.lockMember(member);}
     public Map<String,Object> find(UUID id){return db.one("select * from interest_area where interest_area_id=?",id);}
     public Map<String,Object> region(String code){return db.one("select * from admin_area where area_code=? and active and level='SIGUNGU'",code);}
+    public List<Map<String,Object>> activeDistricts() {
+        return db.rows("""
+            select a.area_code as "regionCode", a.name as "regionName", p.name as "parentRegionName"
+            from admin_area a left join admin_area p on p.area_code=a.parent_area_code
+            where a.active and a.level='SIGUNGU'
+            order by p.name, a.name, a.area_code
+            """);
+    }
     public long count(UUID member){return db.count("select count(*) from interest_area where member_id=?",member);}
     public boolean duplicate(UUID member,String code,UUID except){return db.count("select count(*) from interest_area where member_id=? and area_code=? and interest_area_id<>?",member,code,except)>0;}
     public void create(UUID id,UUID member,String code,String name,Instant now){db.update("insert into interest_area values(?,?,?,?,true,?)",id,member,code,name,now);}
