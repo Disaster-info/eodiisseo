@@ -42,8 +42,8 @@ export default function ManualLocationScreen() {
         {pois === 'loading' && <ActivityIndicator color={C.primary} accessibilityLabel="장소 검색 중" />}
         {pois === 'error' && <Text style={s.notice}>장소 검색에 실패했어요. 잠시 후 다시 시도해 주세요.</Text>}
         {Array.isArray(pois) && pois.length === 0 && <Empty icon="search-outline" text="검색된 장소가 없어요." />}
-        {Array.isArray(pois) && pois.map(p => (
-          <Card key={p.id} onPress={() => { pickLocation(p.region, { name: p.name, lat: p.lat, lon: p.lon }); done(); }}>
+        {Array.isArray(pois) && pois.map((p, i) => (
+          <Card key={`${p.id}-${i}`} onPress={() => { pickLocation(p.region, { name: p.name, lat: p.lat, lon: p.lon }); done(); }}>
             <View style={s.row}>
               <Icon name="location-outline" size={22} color={C.sub} />
               <View style={{ flex: 1 }}>

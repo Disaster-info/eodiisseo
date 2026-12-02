@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { LatLon, Route, coordsOf } from './tmap';
-import { Area, Disaster, DisasterType, Group, Impact, Level, Member, Shelter, Status } from './types';
+import { Area, Disaster, DisasterType, Group, Impact, Level, LocState, Member, Shelter, Status } from './types';
 
 /** 서버가 거절한 요청. code = 백엔드 오류 코드 (예: GROUP_FULL), status = HTTP 상태 */
 export class ApiError extends Error {
@@ -74,31 +74,59 @@ function toDisaster(r: RawDisaster): Disaster | null {
  * 끝까지 받지 못하면 실패로 (일부만 보고 '경보 없음'으로 판단하지 않게)
  */
 const PAGE = 100, MAX_PAGES = 20;
-async function allPages(type: string | undefined, status: string): Promise<RawDisaster[]> {
-  const out: RawDisaster[] = [];
+/**
+ * 재난 조회가 안 될 때 이유 (서버 오류 코드 → 종류). 어느 쪽이든 '경보 없음'으로 보이면 안 됨
+ *   failed = 조회·수집 실패, unverified = 공식 재난정보 수집 범위를 확인하지 못함, stale = 마지막 수집이 오래됨
+ */
+export type DisasterProblem = 'failed' | 'unverified' | 'stale';
+const DISASTER_PROBLEM: Record<string, [DisasterProblem, string]> = {
+  DISASTER_COLLECTION_STALE: ['stale', '공식 재난정보가 최근에 수집되지 않아 지금 상황을 확인할 수 없어요.'],
+  DISASTER_COVERAGE_UNVERIFIED: ['unverified', '공식 재난정보를 어디까지 수집했는지 확인하지 못했어요.'],
+  DISASTER_COLLECTION_PARTIAL: ['unverified', '공식 재난정보가 일부만 수집돼 전체 상황을 확인할 수 없어요.'],
+  DISASTER_COLLECTION_NOT_STARTED: ['unverified', '공식 재난정보 수집이 아직 시작되지 않았어요.'],
+  DISASTER_COLLECTION_FAILED: ['failed', '공식 재난정보 수집에 실패했어요.'],
+};
+export const disasterProblem = (code?: string): DisasterProblem => (code && DISASTER_PROBLEM[code]?.[0]) || 'failed';
+const disasterCall = (path: string) => call<{ disasters: RawDisaster[]; dataStatus?: string | null }>(path).catch(e => {
+  const known = e instanceof ApiError && e.code ? DISASTER_PROBLEM[e.code] : undefined;
+  throw known ? new ApiError(known[1], e.status, e.code) : e;
+});
+/**
+ * 200 응답의 dataStatus → 확인 수준. 'LATEST'(최신·전체 범위 확인)만 정상, 나머지는 문제로 봄 (모르는 값·없음 포함)
+ * 백엔드 값: LATEST · STALE_OR_UNVERIFIED(최신 아님 또는 범위 미확인) · PARTIAL_COVERAGE(일부 범위만 확인)
+ */
+const checkOf = (dataStatus?: string | null): DisasterProblem | null =>
+  dataStatus === 'LATEST' ? null : dataStatus === 'PARTIAL_COVERAGE' ? 'unverified' : 'stale';
+const worse = (a: DisasterProblem | null, b: DisasterProblem | null) => (a === 'unverified' || b === 'unverified' ? 'unverified' : a ?? b);
+async function allPages(type: string | undefined, status: string): Promise<{ rows: RawDisaster[]; check: DisasterProblem | null }> {
+  const rows: RawDisaster[] = [];
+  let check: DisasterProblem | null = null;
   for (let page = 0; page < MAX_PAGES; page++) {
-    const rows = (await call<{ disasters: RawDisaster[] }>(`/api/v1/disasters?${q({ type, status, page, size: PAGE })}`)).disasters ?? [];
-    out.push(...rows);
-    if (rows.length < PAGE) return out;
+    const r = await disasterCall(`/api/v1/disasters?${q({ type, status, page, size: PAGE })}`);
+    rows.push(...(r.disasters ?? []));
+    check = worse(check, checkOf(r.dataStatus));
+    if ((r.disasters ?? []).length < PAGE) return { rows, check };
   }
   throw new ApiError('재난 정보가 너무 많아 모두 받지 못했어요.', 0);
 }
 // 재난 목록 화면용: 상태별로 page 번째 묶음(size 개)만 받음 → 아래로 내리면 다음 묶음. more = 다음 묶음이 더 있을 수 있음
 // (홈 화면은 영향 판단에 전체가 필요해 fetchDisasters 로 모두 받음)
-export async function fetchDisasterPage(opt: { type?: DisasterType; ended?: boolean }, page: number, size = 20): Promise<{ items: Disaster[]; more: boolean }> {
+export async function fetchDisasterPage(opt: { type?: DisasterType; ended?: boolean }, page: number, size = 20): Promise<{ items: Disaster[]; more: boolean; check: DisasterProblem | null }> {
   const type = opt.type ? TYPE_CODE[opt.type] : undefined;
   const statuses = opt.ended ? ['ENDED', 'LIFTED'] : ['OCCURRED', 'ONGOING'];
-  const rows = await Promise.all(statuses.map(status =>
-    call<{ disasters: RawDisaster[] }>(`/api/v1/disasters?${q({ type, status, page, size })}`).then(r => r.disasters ?? [])));
-  return { items: rows.flat().map(toDisaster).filter((d): d is Disaster => !!d), more: rows.some(r => r.length === size) };
+  const got = await Promise.all(statuses.map(status => disasterCall(`/api/v1/disasters?${q({ type, status, page, size })}`)));
+  const rows = got.map(r => r.disasters ?? []);
+  return { items: rows.flat().map(toDisaster).filter((d): d is Disaster => !!d), more: rows.some(r => r.length === size),
+    check: got.map(r => checkOf(r.dataStatus)).reduce(worse, null) };
 }
-export async function fetchDisasters(opt: { type?: DisasterType; ended?: boolean } = {}): Promise<Disaster[]> {
+/** list = 재난, check = 받은 자료가 '최신·전체 범위 확인'이 아니면 그 이유 (그때는 '경보 없음'을 단정하지 않음) */
+export async function fetchDisasters(opt: { type?: DisasterType; ended?: boolean } = {}): Promise<{ list: Disaster[]; check: DisasterProblem | null }> {
   const type = opt.type ? TYPE_CODE[opt.type] : undefined;
   const statuses = opt.ended ? ['ENDED', 'LIFTED'] : ['OCCURRED', 'ONGOING'];
   const pages = await Promise.all(statuses.map(status => allPages(type, status)));
   // 상태별로 따로 받는 사이 상태가 바뀌면(발생→진행중) 같은 재난이 두 번 올 수 있어 id 로 하나만 남김
-  const byId = new Map(pages.flat().map(r => [r.disasterId, r]));
-  return [...byId.values()].map(toDisaster).filter((d): d is Disaster => !!d);
+  const byId = new Map(pages.flatMap(p => p.rows).map(r => [r.disasterId, r]));
+  return { list: [...byId.values()].map(toDisaster).filter((d): d is Disaster => !!d), check: pages.map(p => p.check).reduce(worse, null) };
 }
 
 const AI: Record<string, NonNullable<Disaster['ai']>['status']> = { COMPLETED: '완료', PENDING: '대기', FAILED: '실패', STALE: '갱신 대기' };
@@ -145,12 +173,17 @@ export function sameRegion(disasterRegion: string, base: string) {
 }
 
 // ── 날씨 (FS-WEATHER-001) ─────────────────────────────
-export type Weather = { temp: number | null; code: string; text: string; at: string; stale: boolean; tip?: string };
+// at = 기온 실황 관측 시각, sky = 하늘상태 근거 (OBSERVATION 실황 · FORECAST 예보(skyAt = 예보 기준 시각) · 그 밖 = 미확인)
+// 서버가 준 상태 그대로 표시 (미확인을 앱이 다른 상태로 고치지 않음). stale = 서버가 최신 자료가 아니라고 표시
+export type Weather = { temp: number | null; code: string; text: string; at: string; sky: 'OBSERVATION' | 'FORECAST' | 'UNKNOWN'; skyAt?: string; collectedAt?: string; stale: boolean; tip?: string };
 export async function fetchWeather(where: { lat: number; lon: number } | { areaId: string }): Promise<Weather> {
-  const r = await call<{ temperature?: number | null; weatherCode: string; weatherText?: string; observedAt?: string; stale?: boolean; guidance?: string | null }>(
+  const r = await call<{ temperature?: number | null; weatherCode: string; weatherText?: string; observedAt?: string; collectedAt?: string | null;
+    conditionBasis?: string | null; skyValidAt?: string | null; stale?: boolean; guidance?: string | null }>(
     `/api/v1/weather/current?${q('areaId' in where ? { interestAreaId: where.areaId } : { latitude: where.lat, longitude: where.lon })}`);
+  const sky = r.conditionBasis === 'OBSERVATION' || r.conditionBasis === 'FORECAST' ? r.conditionBasis : 'UNKNOWN';
   return { temp: typeof r.temperature === 'number' ? r.temperature : null, code: r.weatherCode, text: r.weatherText ?? '날씨 정보 없음',
-    at: stamp(r.observedAt).slice(6), stale: !!r.stale, tip: r.guidance ?? undefined };
+    at: stamp(r.observedAt).slice(6), sky, skyAt: r.skyValidAt ? stamp(r.skyValidAt).slice(6) : undefined,
+    collectedAt: r.collectedAt ? stamp(r.collectedAt).slice(6) : undefined, stale: !!r.stale, tip: r.guidance ?? undefined };
 }
 
 // ── 대피소 (FS-SHELTER-001·002) ───────────────────────
@@ -165,14 +198,38 @@ const detailFields = (r: RawShelterDetail) => ({
 });
 const DETAIL_MAX = 5; // ponytail: 목록 API 에 유형·수용인원이 없어 가까운 5곳만 상세 조회. 목록 API 가 주면 제거
 
-/** 가까운 대피소: 서버가 1km 부터 넓혀 찾은 첫 반경과 직선거리순 목록 (최대 5km, 없으면 빈 목록) */
-export async function fetchShelters(where: { lat: number; lon: number } | { areaId: string }): Promise<{ radius: number; list: Shelter[] }> {
-  const r = await call<{ searchedRadiusKm: number; shelters: { shelterId: string; name: string; address: string; latitude: number; longitude: number; distanceMeters: number }[] }>(
-    `/api/v1/shelters/nearby?${q('areaId' in where ? { interestAreaId: where.areaId } : { latitude: where.lat, longitude: where.lon })}`);
-  const list: Shelter[] = (r.shelters ?? []).map(x => ({ id: x.shelterId, name: x.name, addr: x.address, lat: x.latitude, lon: x.longitude, distance: Math.round(x.distanceMeters / 100) / 10 }));
+/**
+ * 대피 목적 (서버 purpose). 생략하면 서버 기본값 = 지진 옥외대피장소
+ * ponytail: 목적별 시설 정의는 백엔드 인수인계 문서 기준. 목적이 늘면 이 표에 추가
+ */
+export const PURPOSES = [
+  { code: 'EARTHQUAKE_IMMEDIATE', label: '지진 · 즉시 대피' }, { code: 'EARTHQUAKE_STAY', label: '지진 · 머물 곳' },
+  { code: 'FLOOD', label: '침수' }, { code: 'WILDFIRE', label: '산불' }, { code: 'CIVIL_DEFENSE', label: '민방위' },
+] as const;
+export type Purpose = (typeof PURPOSES)[number]['code'];
+type RawNearby = { shelterId: string; name: string; address: string; latitude: number; longitude: number; distanceMeters: number;
+  shelterType?: string | null; organization?: string | null; updatedAt?: string | null; underground?: boolean | null; collectedAt?: string | null };
+/**
+ * 가까운 대피소: 서버가 1km 부터 넓혀 찾은 첫 반경과 직선거리순 목록 (최대 5km, 없으면 빈 목록)
+ * unverifiedNote: 침수 목적에서 지하 여부를 확인하지 못한 시설이 있어 추천에서 뺐다는 서버 안내 (목록이 비어도 있을 수 있음)
+ */
+export async function fetchShelters(where: { lat: number; lon: number } | { areaId: string }, purpose?: Purpose): Promise<{ radius: number; list: Shelter[]; unverified: boolean }> {
+  const r = await call<{ searchedRadiusKm: number; shelters: RawNearby[]; recommendationLimit?: { hasUnverifiedFacilities: boolean; reason?: string | null } | null }>(
+    `/api/v1/shelters/nearby?${q({ ...('areaId' in where ? { interestAreaId: where.areaId } : { latitude: where.lat, longitude: where.lon }), purpose })}`);
+  // 목적별 조회를 지원하는 서버는 recommendationLimit 키를 항상 보냄(null 포함). 키가 없으면 purpose 를 무시하고 지진 옥외대피장소를 준 것
+  // → 다른 목적(침수 등)으로 잘못 보여 주지 않게 실패로 처리
+  if (purpose && !('recommendationLimit' in r)) throw new Error('이 서버에서는 대피 목적별 조회를 아직 제공하지 않아요. 기본(지진 옥외대피)으로 확인하세요.');
+  const list: Shelter[] = (r.shelters ?? []).map(x => ({ id: x.shelterId, name: x.name, addr: x.address, lat: x.latitude, lon: x.longitude, distance: Math.round(x.distanceMeters / 100) / 10,
+    type: x.shelterType ? SHELTER_TYPE[x.shelterType] : undefined, org: x.organization ?? undefined, updatedAt: x.updatedAt ? x.updatedAt.slice(0, 10) : undefined,
+    collectedAt: x.collectedAt ? stamp(x.collectedAt) : undefined, underground: typeof x.underground === 'boolean' ? x.underground : undefined }));
+  // 수용인원은 상세에만 있어 가까운 곳만 상세 조회 (목록에 있는 값은 덮어쓰지 않음)
   const details = await Promise.allSettled(list.slice(0, DETAIL_MAX).map(x => call<RawShelterDetail>(`/api/v1/shelters/${x.id}`)));
-  details.forEach((d, i) => { if (d.status === 'fulfilled') Object.assign(list[i], detailFields(d.value)); });
-  return { radius: r.searchedRadiusKm, list };
+  details.forEach((d, i) => {
+    if (d.status !== 'fulfilled') return;
+    const f = detailFields(d.value);
+    list[i] = { ...list[i], capacity: f.capacity, type: list[i].type ?? f.type, org: list[i].org ?? f.org, updatedAt: list[i].updatedAt ?? f.updatedAt };
+  });
+  return { radius: r.searchedRadiusKm, list, unverified: !!r.recommendationLimit?.hasUnverifiedFacilities };
 }
 /** 대피소 한 곳 (경로 화면). 없으면 null */
 export async function fetchShelter(id: string): Promise<Shelter | null> {
@@ -188,8 +245,17 @@ export async function fetchShelter(id: string): Promise<Shelter | null> {
 // ── 안심그룹 (FS-GROUP) ───────────────────────────────
 export const CATEGORY_CODE: Record<string, string> = { 가족: 'FAMILY', 친구: 'FRIEND', 기타: 'OTHER' };
 const CATEGORY: Record<string, string> = { FAMILY: '가족', FRIEND: '친구', OTHER: '기타' };
+// 서버 판정 → 화면. 서버는 '영향지역 밖'을 확정하지 않음(전 재난 범위를 증명할 수 없음) → 포함이 아니면 판단 불가·위치 없음뿐
+// 모르는 상태값은 '판단 불가' (안전·영향지역 밖으로 보이지 않게)
 const IMPACT: Record<string, Impact> = {
-  INSIDE_AFFECTED_AREA: '영향지역 포함', OUTSIDE_AFFECTED_AREA: '영향지역 밖', AFFECTED_AREA_UNKNOWN: '판단 불가', LOCATION_UNAVAILABLE: '위치정보 미제공',
+  INSIDE_AFFECTED_AREA: '영향지역 포함', AFFECTED_AREA_UNKNOWN: '판단 불가', LOCATION_UNAVAILABLE: '위치정보 미제공',
+};
+// 위치 최신성 (서버 locationStatus): 최신 · 오래됨(공유 중이지만 갱신이 끊김) · 위치 없음(공유는 켰지만 아직 보낸 적 없음) · 공유 안 함 · 확인 불가(위치 API 실패)
+const LOC: Record<string, LocState> = { AVAILABLE: '최신', STALE: '오래됨', NO_LOCATION: '위치 없음', NOT_SHARED: '공유 안 함' };
+// 영향 판정을 못 한 이유 (서버 오류 코드). 모르는 코드는 서버 문구
+const IMPACT_ERR: Record<string, string> = {
+  GIS_DEPENDENCY_NOT_READY: '재난 영향지역 자료가 아직 연결되지 않아 판정할 수 없어요.',
+  LOCATION_DEPENDENCY_NOT_READY: '위치 정보 저장소가 아직 연결되지 않아 판정할 수 없어요.',
 };
 type RawLoc = { memberId: string; locationStatus: string; latitude?: number | null; longitude?: number | null; updatedAt?: string | null };
 
@@ -198,23 +264,35 @@ async function fetchGroup(id: string, me: string): Promise<Group> {
   const [detail, locs, impacts] = await Promise.all([
     call<{ groupId: string; name: string; category: string; inviteCode: string; myRole: string; members: { memberId: string; name: string; role: string }[] }>(`/api/v1/groups/${id}`),
     call<{ members: RawLoc[] }>(`/api/v1/groups/${id}/members/locations`).catch(() => null),
-    call<{ members: { memberId: string; status: string }[] }>(`/api/v1/groups/${id}/members/disaster-status`).catch(() => null),
+    call<{ members: { memberId: string; status: string; evaluatedAt?: string | null }[] }>(`/api/v1/groups/${id}/members/disaster-status`)
+      .catch((e: unknown) => ({ failed: e instanceof ApiError && e.code && IMPACT_ERR[e.code] ? IMPACT_ERR[e.code] : `재난 영향상태를 받지 못했어요. (${errText(e)})` })),
   ]);
-  const loc = new Map(locs?.members.map(m => [m.memberId, m]));
-  const hit = new Map(impacts?.members.map(m => [m.memberId, IMPACT[m.status]]));
+  // 응답에 members 가 빠져 와도 화면 전체가 실패하지 않게 (해당 구성원은 '확인 불가'로 표시됨)
+  const loc = new Map((locs?.members ?? []).map(m => [m.memberId, m]));
+  const impactRows = 'failed' in impacts ? [] : impacts.members ?? [];
+  const hit = new Map(impactRows.map(m => [m.memberId, IMPACT[m.status] ?? '판단 불가']));
+  const evaluated = impactRows.map(m => ms(m.evaluatedAt)).find(t => t !== undefined);
   const members: Member[] = detail.members.map(m => {
     const l = loc.get(m.memberId);
+    const state: LocState = l ? LOC[l.locationStatus] ?? '확인 불가' : '확인 불가';
     const sharing = l ? l.locationStatus !== 'NOT_SHARED' : false;
     const has = l?.locationStatus === 'AVAILABLE' || l?.locationStatus === 'STALE';
-    return { id: m.memberId, name: m.memberId === me ? '나' : m.name, admin: m.role === 'ADMIN', sharing,
-      lat: has ? l?.latitude ?? undefined : undefined, lon: has ? l?.longitude ?? undefined : undefined, updatedAt: ms(l?.updatedAt),
-      impact: hit.get(m.memberId) ?? (sharing ? '판단 불가' : '위치정보 미제공') };
+    // 위치가 오래됐거나 없으면 서버가 판정하지 않음(LOCATION_UNAVAILABLE) → 공유 중이면 '판단 불가', 아니면 '위치정보 미제공'
+    const judged = hit.get(m.memberId);
+    const impact: Impact = judged === '위치정보 미제공' && sharing ? '판단 불가' : judged ?? (sharing ? '판단 불가' : '위치정보 미제공');
+    return { id: m.memberId, name: m.memberId === me ? '나' : m.name, admin: m.role === 'ADMIN', sharing, loc: state,
+      lat: has ? l?.latitude ?? undefined : undefined, lon: has ? l?.longitude ?? undefined : undefined, updatedAt: ms(l?.updatedAt), impact };
   });
-  return { id: detail.groupId, name: detail.name, category: CATEGORY[detail.category] ?? '기타', code: detail.inviteCode, admin: detail.myRole === 'ADMIN', members };
+  return { id: detail.groupId, name: detail.name, category: CATEGORY[detail.category] ?? '기타', code: detail.inviteCode, admin: detail.myRole === 'ADMIN', members,
+    impactNote: 'failed' in impacts ? impacts.failed : undefined, evaluatedAt: evaluated };
 }
 export async function fetchGroups(me: string): Promise<Group[]> {
   const { groups } = await call<{ groups: { groupId: string }[] }>('/api/v1/groups');
-  return Promise.all(groups.map(g => fetchGroup(g.groupId, me)));
+  // 목록을 받은 뒤 상세를 받기 전에 제외·삭제된 그룹(403·404)은 빼고 나머지만 보여 줌. 다른 실패는 전체 실패로 (일부만 보고 안심하지 않게)
+  const got = await Promise.allSettled((groups ?? []).map(g => fetchGroup(g.groupId, me)));
+  const bad = got.find(r => r.status === 'rejected' && !(r.reason instanceof ApiError && (r.reason.status === 403 || r.reason.status === 404)));
+  if (bad?.status === 'rejected') throw bad.reason;
+  return got.flatMap(r => (r.status === 'fulfilled' ? [r.value] : []));
 }
 // 서버 오류 코드 → 사용자 문구 (모르는 코드는 서버 문구)
 const GROUP_ERR: Record<string, string> = {
@@ -280,10 +358,21 @@ export const checkItem = (listId: string, itemId: string, completed: boolean) =>
 // ── AI 행동요령 (FS-CHAT-001) ─────────────────────────
 export const AI_QUESTION_MAX = 2000; // 백엔드 ChatRequest.MAX_LENGTH 와 같게
 // 공식 자료 검색 + AI 생성이라 일반 요청(15초)보다 길게 기다림
-export async function askGuidance(question: string) {
-  const r = await call<{ answerType: 'AI' | 'FALLBACK'; answer: string; sources: { organization: string; title: string }[] }>('/api/v1/ai/guidance', send('POST', { question }), 60_000);
-  return { text: r.answer, fallback: r.answerType !== 'AI', sources: (r.sources ?? []).map(x => `${x.organization} · ${x.title}`) };
+// conversationId: 서버가 앞 답변에서 준 대화 ID 가 있을 때만 보냄 (연속 대화). 새 대화는 생략
+export async function askGuidance(question: string, conversationId?: string) {
+  const r = await call<{ answerType: 'AI' | 'FALLBACK'; answer: string; sources: { organization: string; title: string }[]; conversationId?: string | null }>(
+    '/api/v1/ai/guidance', send('POST', { question, ...(conversationId && { conversationId }) }), 60_000);
+  return { text: r.answer, fallback: r.answerType !== 'AI', sources: (r.sources ?? []).map(x => `${x.organization} · ${x.title}`), conversationId: r.conversationId ?? undefined };
 }
+/**
+ * 외부 AI 처리 동의 (질문을 외부 AI 로 보내 답을 만드는 데 대한 동의)
+ * consented = 지금 유효한 동의, processingEnabled = 서버에서 외부 AI 처리를 켜 둠 (꺼져 있으면 동의해도 기본 행동요령만)
+ */
+export type AiConsent = { hasRecord: boolean; consented: boolean; explicitlyDenied: boolean; processingEnabled: boolean };
+export const aiConsentApi = {
+  get: () => call<AiConsent>('/api/v1/members/me/ai-consent'),
+  set: (consented: boolean) => call<AiConsent>('/api/v1/members/me/ai-consent', send('PATCH', { consented })),
+};
 
 // ── 회원·위치 ─────────────────────────────────────────
 // 관리자인 그룹이 남아 있으면 서버가 409(GROUP_ADMIN_ACTION_REQUIRED) — 일반 문구 대신 할 일을 안내
@@ -319,14 +408,15 @@ export const opsApi = {
  * key = null 이면 조회하지 않음 (조회 조건이 아직 없을 때)
  */
 export function useLoad<T>(key: string | null, load: () => Promise<T>) {
-  const [state, setState] = useState<{ key: string; data?: T; error?: string } | null>(null);
+  // code = 실패 시 서버 오류 코드 (화면이 실패 종류를 구분할 때)
+  const [state, setState] = useState<{ key: string; data?: T; error?: string; code?: string } | null>(null);
   const loadRef = useRef(load);
   useEffect(() => { loadRef.current = load; });
   const seq = useRef(0); // 가장 최근 요청 번호: 화면을 떠났거나 더 새 요청이 있으면 결과를 버림
   const run = useCallback((k: string) => {
     const my = ++seq.current;
     return loadRef.current().then(data => { if (my === seq.current) setState({ key: k, data }); },
-      e => { if (my === seq.current) setState({ key: k, error: errText(e) }); });
+      e => { if (my === seq.current) setState({ key: k, error: errText(e), code: e instanceof ApiError ? e.code : undefined }); });
   }, []);
   useEffect(() => {
     if (key !== null) run(key);
@@ -336,7 +426,7 @@ export function useLoad<T>(key: string | null, load: () => Promise<T>) {
   /** 같은 조건으로 다시 조회 (끝나면 resolve). 다시 받는 동안 이전 결과를 그대로 보여 줌 */
   const reload = useCallback(() => (key === null ? Promise.resolve() : run(key)), [key, run]);
   const mine = state?.key === key ? state : null; // 다른 조건의 결과는 보여 주지 않음
-  return { data: mine?.data, error: mine?.error, loading: key !== null && !mine, reload };
+  return { data: mine?.data, error: mine?.error, code: mine?.code, loading: key !== null && !mine, reload };
 }
 
 /**
@@ -344,12 +434,12 @@ export function useLoad<T>(key: string | null, load: () => Promise<T>) {
  * target = null 이면 조회하지 않음 (기준 위치를 아직 모름)
  */
 export type Base = { areaId: string } | { pos: LatLon | null; region: string };
-export function useShelters(target: Base | null) {
-  const key = !target ? null : 'areaId' in target ? `a:${target.areaId}` : target.pos ? `p:${target.pos.lat},${target.pos.lon}` : `r:${target.region}`;
-  return useLoad(key, async () => {
+export function useShelters(target: Base | null, purpose?: Purpose) {
+  const at = !target ? null : 'areaId' in target ? `a:${target.areaId}` : target.pos ? `p:${target.pos.lat},${target.pos.lon}` : `r:${target.region}`;
+  return useLoad(at && `${at}|${purpose ?? ''}`, async () => {
     if (!target) throw new Error('기준 위치 없음');
-    if ('areaId' in target) return { from: null, ...(await fetchShelters({ areaId: target.areaId })) };
+    if ('areaId' in target) return { from: null, ...(await fetchShelters({ areaId: target.areaId }, purpose)) };
     const from = target.pos ?? (await coordsOf(target.region));
-    return { from, ...(await fetchShelters(from)) };
+    return { from, ...(await fetchShelters(from, purpose)) };
   });
 }

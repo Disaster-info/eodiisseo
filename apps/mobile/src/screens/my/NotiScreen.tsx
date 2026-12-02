@@ -1,17 +1,20 @@
 // FS-NOTI-001 재난 알림 설정, FS-NOTI-002 알림 내역 (선택 시 재난 상세로)
 import { router } from 'expo-router';
-import { Pressable, Text, View } from 'react-native';
+import { Platform, Pressable, Text, View } from 'react-native';
 import { AppSwitch, Card, Chip, Empty, Header, Icon, Label, Page, notify, useTheme } from '../../components/ui';
+import { pushAvailable } from '../../data/push';
 import { Noti, errText } from '../../data/server';
 import { LEVELS } from '../../data/types';
 import { useApp } from '../../store/AppContext';
 
 export default function NotiScreen() {
   const { C, s } = useTheme();
-  const { noti, notiState, loadNoti, setNoti, areas } = useApp();
+  const { noti, notiState, loadNoti, setNoti, areas, pushState: device } = useApp();
   const targets = noti.areaIds.filter(a => areas.some(x => x.id === a)); // 삭제된 관심지역은 자동 제외
   // 서버에 저장. 실패하면 서버 값으로 되돌아가고 안내
   const save = (change: Partial<Noti>) => { setNoti(change).catch(e => notify('알림 설정을 저장하지 못했어요', errText(e))); };
+  // 이 기기의 푸시 등록·해지는 AppContext 가 최신 알림 설정 하나만 따라 처리 (켜기 = 권한 요청 + FCM 토큰 등록, 끄기 = 등록 해지)
+  const toggle = (on: boolean) => save({ on });
   const toggleArea = (a: string) => save({ areaIds: targets.includes(a) ? targets.filter(x => x !== a) : [...targets, a] });
 
   return (
@@ -29,8 +32,16 @@ export default function NotiScreen() {
           <View style={[s.row, { gap: 12 }]}>
             <Icon name="notifications" size={22} color={C.primary} />
             <Text style={[s.bold, { flex: 1 }]}>재난 알림 받기</Text>
-            <AppSwitch accessibilityLabel="재난 알림 받기" value={noti.on} onValueChange={on => save({ on })} />
+            <AppSwitch accessibilityLabel="재난 알림 받기" value={noti.on} onValueChange={toggle} />
           </View>
+          {/* 이 기기에서 푸시를 실제로 받을 수 있는지 (받을 수 없는데 켜져 있다고 착각하지 않게) */}
+          <Text style={[s.small, { marginTop: 6, color: device === 'denied' || device === 'error' ? C.warning : C.sub }]}>
+            {!pushAvailable()
+              ? Platform.OS === 'android' ? '이 앱 빌드에는 푸시 설정(Firebase)이 없어 이 기기로는 알림이 오지 않아요.' : '이 기기(웹·iOS)에서는 아직 푸시 알림을 받을 수 없어요. 알림 설정은 서버에 저장돼요.'
+              : device === 'denied' ? '휴대폰 설정에서 이 앱의 알림 권한을 허용해야 알림이 와요.'
+              : device === 'error' ? '이 기기를 알림 받을 기기로 등록하지 못했어요. 알림을 껐다 켜서 다시 시도하세요.'
+              : !noti.on ? '알림을 켜면 이 기기를 알림 받을 기기로 등록해요.' : device === 'ok' ? '이 기기로 알림을 받아요. 알림을 누르면 해당 재난 정보로 이동해요.' : '이 기기를 알림 받을 기기로 등록하는 중이에요…'}
+          </Text>
         </Card>
 
         {noti.on && (

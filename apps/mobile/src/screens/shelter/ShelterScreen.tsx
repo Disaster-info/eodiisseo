@@ -5,11 +5,11 @@
 // 노선은 실제 길이 아니라 직선거리 순서 → '직선거리' 표기를 빼지 않음
 import { router } from 'expo-router';
 import { useState } from 'react';
-import { ActivityIndicator, Pressable, Text, View, useWindowDimensions } from 'react-native';
+import { ActivityIndicator, Pressable, ScrollView, Text, View, useWindowDimensions } from 'react-native';
 import { TmapView } from '../../components/map';
 import { BandTabs, Coupon } from '../../components/ticket';
-import { Btn, Empty, Icon, Page, useTheme } from '../../components/ui';
-import { sameRegion, useShelters } from '../../data/server';
+import { Btn, Chip, Empty, Icon, Page, useTheme } from '../../components/ui';
+import { PURPOSES, Purpose, sameRegion, useShelters } from '../../data/server';
 import { MAX_RADIUS } from '../../data/types';
 import { useApp } from '../../store/AppContext';
 
@@ -54,8 +54,10 @@ export default function ShelterScreen() {
   const area = others.find(a => a.id === base); // 지운 관심지역·기준 위치와 같아진 지역은 기준 위치 모드로
   const tab = area ? area.id : CURRENT;
   const region = area ? area.name : location;
-  const found = useShelters(area ? { areaId: area.id } : locState === 'ok' ? { pos: basePos, region: location } : null);
-  const { radius = MAX_RADIUS, list = [] } = found.data ?? {};
+  // 대피 목적: 생략(기본) = 서버 기본값(지진 옥외대피장소) — 기존 동작 그대로
+  const [purpose, setPurpose] = useState<Purpose | undefined>(undefined);
+  const found = useShelters(area ? { areaId: area.id } : locState === 'ok' ? { pos: basePos, region: location } : null, purpose);
+  const { radius = MAX_RADIUS, list = [], unverified = false } = found.data ?? {};
   const pickBase = (r: string) => setBase(r);
   const nearest = list[0];
   // 지도 높이: 화면 높이의 30% (200~400). 크게 볼 때는 '크게 보기'(전체 화면)
@@ -69,6 +71,20 @@ export default function ShelterScreen() {
   return (
     <Page band={64}>
       <BandTabs label="기준 위치" items={tabs} value={tab} onChange={pickBase} />
+      <View accessibilityRole="radiogroup" accessibilityLabel="대피 목적">
+        <Text style={[s.small, { marginBottom: 4 }]}>대피 목적</Text>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+          <Chip text="기본 (지진 옥외대피)" on={!purpose} onPress={() => setPurpose(undefined)} />
+          {PURPOSES.map(p => <Chip key={p.code} text={p.label} on={purpose === p.code} onPress={() => setPurpose(p.code)} />)}
+        </ScrollView>
+      </View>
+      {/* 침수: 지상으로 확인된 시설만 추천. 지하 여부를 모르는 시설이 반경 안에 있으면 서버가 알려 줌 (목록이 비어도) */}
+      {purpose === 'FLOOD' && unverified && !found.loading && (
+        <View style={[s.row, { alignItems: 'flex-start' }]}>
+          <Icon name="alert-circle-outline" size={16} color={C.warning} />
+          <Text style={[s.small, { flex: 1, color: C.warning, fontWeight: '700' }]}>지하 여부를 확인하지 못한 시설은 침수 대피 추천에서 뺐어요. 아래에 없는 시설도 있을 수 있으니 지자체 안내를 함께 확인하세요.</Text>
+        </View>
+      )}
 
       {found.loading && <ActivityIndicator color={C.tabOn} accessibilityLabel="대피소를 찾는 중" />}
       {found.error && (
@@ -112,7 +128,9 @@ export default function ShelterScreen() {
                     </View>
                     <Text style={first ? s.muted : s.small}>{sh.type ?? '유형 정보 없음'} · {sh.capacity ? `수용 ${sh.capacity.toLocaleString()}명` : '수용인원 정보 없음'}</Text>
                     <Text style={s.small}>{sh.addr}</Text>
-                    <Text style={s.small}>{sh.org ?? '출처 확인 중'} · {sh.updatedAt ? `자료 갱신 ${sh.updatedAt}` : '자료 갱신일 없음'}</Text>
+                    {/* 지하 여부는 확인된 경우만 (모르면 '미확인') */}
+                    <Text style={s.small}>{sh.underground === undefined ? '지하 여부 미확인' : sh.underground ? '지하 시설' : '지상 시설'}</Text>
+                    <Text style={s.small}>{sh.org ?? '제공기관 정보 없음'} · {sh.updatedAt ? `시설 정보 수정 ${sh.updatedAt}` : '수정일 없음'}{sh.collectedAt ? ` · 서버 수집 ${sh.collectedAt}` : ''}</Text>
                   </View>
                   <View style={{ alignItems: 'flex-end', gap: 8 }}>
                     <Text style={[s.num, first ? [s.display, { fontSize: 28, lineHeight: 32 }] : [s.bold, { fontSize: 19, fontWeight: '900' }]]}>{sh.distance}<Text style={s.small}>km</Text></Text>
@@ -131,7 +149,7 @@ export default function ShelterScreen() {
           </View>
         </View>
       )}
-      <Text style={s.small}>출처: 공공 대피소 자료(서버 수집). 거리는 기준 위치에서 잰 직선거리예요. 노선은 실제 길이 아니에요.</Text>
+      <Text style={s.small}>출처: 공공 대피소 자료(서버 수집). 거리는 기준 위치에서 잰 직선거리예요. 노선은 실제 길이 아니에요. 목록은 지금 들어갈 수 있는지나 가는 길이 안전한지를 보장하지 않아요.</Text>
     </Page>
   );
 }

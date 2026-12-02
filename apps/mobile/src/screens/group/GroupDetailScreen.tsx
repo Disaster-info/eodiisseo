@@ -4,8 +4,9 @@ import * as Clipboard from 'expo-clipboard';
 import { router } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { Pressable, Text, TextInput, View } from 'react-native';
+import { TmapView } from '../../components/map';
 import { Coupon, Field, MONO, Perf, Stamp } from '../../components/ticket';
-import { AppSwitch, Btn, Chip, Header, Icon, MapBox, Page, STALE_MIN, ageMin, confirm, freshness, impactColor, knownImpact, notify, useTheme } from '../../components/ui';
+import { AppSwitch, Btn, Chip, Header, Icon, MapBox, Page, confirm, freshness, staleLoc, impactColor, knownImpact, notify, useTheme } from '../../components/ui';
 import { errText, groupApi } from '../../data/server';
 import { CATEGORIES, IMPACT_ICON, Impact, Member } from '../../data/types';
 import { useApp } from '../../store/AppContext';
@@ -64,6 +65,8 @@ export default function GroupDetailScreen({ id }: { id: string }) {
     () => run('권한을 넘기지 못했어요', () => groupApi.transfer(id, m.id), () => { setManaging(false); setEdit(null); })); // 권한을 넘기면 관리·수정 모드 종료
   // 관리 모드는 관리자이고 나 말고 구성원이 있을 때만 (권한을 잃거나 혼자 남으면 버튼이 사라짐)
   const canManage = me.admin && g.members.length > 1;
+  const pins = g.members.filter(m => m.sharing && Number.isFinite(m.lat) && Number.isFinite(m.lon))
+    .map(m => ({ lat: m.lat!, lon: m.lon!, title: m.name, me: m.id === me.id }));
   const managingNow = managing && canManage;
   // ponytail: 백엔드에 '권한 이전 + 탈퇴' 한 번에 하는 API 가 없어 두 번 요청. 이전 후 탈퇴가 실패하면 일반 구성원으로 남음 (안내함)
   const transferAndLeave = (m: Member) => confirm('권한 이전 후 탈퇴', `${m.name}님에게 관리자 권한을 넘기고 탈퇴할까요?`, '탈퇴',
@@ -121,14 +124,23 @@ export default function GroupDetailScreen({ id }: { id: string }) {
             <Field label="확인 필요" value={`${check}명`} mono />
           </View>
           <Perf />
+          {/* 영향 판정을 받지 못했으면 이유를 먼저 (모두 '판단 불가'로 보이는 까닭). 판정을 받았으면 판정 시각 */}
+          {g.impactNote ? (
+            <View style={[s.row, { marginBottom: 6, alignItems: 'flex-start' }]}>
+              <Icon name="help-circle" size={16} color={C.warning} />
+              <Text style={[s.small, { flex: 1, color: C.warning, fontWeight: '700' }]}>{g.impactNote} 그룹원의 안전 여부는 직접 확인하세요.</Text>
+            </View>
+          ) : g.evaluatedAt !== undefined && (
+            <Text style={[s.small, { marginBottom: 4 }]}>재난 영향 판정 {new Date(g.evaluatedAt).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })} 기준 · 포함이 아니면 “판단 불가”로 표시해요 (안전을 뜻하지 않아요)</Text>
+          )}
           <View style={[s.row, { marginBottom: 2 }]}>
-            <Text style={[s.small, { flex: 1 }]}>구성원 · 위험한 순 · 마지막 위치</Text>
-            <Text style={s.small}>상태</Text>
+            <Text style={[s.small, { flex: 1 }]}>구성원 · 위험한 순 · 위치 최신성</Text>
+            <Text style={s.small}>영향 판정</Text>
           </View>
           {sorted.map((m, n) => {
             const k = knownImpact(m);
             // 오래된 위치로는 영향상태를 확정하지 않음
-            const old = (ageMin(m.updatedAt) ?? 0) > STALE_MIN && (m.impact === '영향지역 포함' || m.impact === '영향지역 밖');
+            const old = staleLoc(m) && (m.impact === '영향지역 포함' || m.impact === '영향지역 밖');
             const vague = k === '판단 불가' || k === '위치정보 미제공';
             return (
               <View key={m.id} style={[s.row, { paddingVertical: 10, gap: 10 }, n > 0 && s.divTop]}>
@@ -137,7 +149,7 @@ export default function GroupDetailScreen({ id }: { id: string }) {
                     <Text style={[s.bold, { fontWeight: '900' }]}>{m.name}</Text>
                     {m.admin && <><Icon name="ribbon" size={16} color={C.warning} /><Text style={s.small}>관리자</Text></>}
                   </View>
-                  <Text style={[s.muted, { marginTop: 0 }]}>{m.sharing ? freshness(m.updatedAt) : '위치공유 OFF'}</Text>
+                  <Text style={[s.muted, { marginTop: 0 }]}>{m.sharing ? freshness(m.updatedAt, m.loc) : '위치공유 OFF'}</Text>
                   {old && <Text style={[s.small, { color: C.warning }]}>{m.impact} · 오래된 위치 기준, 확인 필요</Text>}
                 </View>
                 {/* 관리 모드: 상태 도장 자리에 동작 버튼 (나 자신은 그대로 도장). 제외·권한 이전은 확인 후 처리 */}
@@ -192,7 +204,9 @@ export default function GroupDetailScreen({ id }: { id: string }) {
           </View>
           <Text style={s.muted}>OFF 시 즉시 그룹원에게 위치 제공이 중단됩니다.</Text>
         </Coupon>
-        <MapBox><Text style={s.muted}>그룹원 위치 지도 (공유 ON 구성원만 표시)</Text></MapBox>
+        {/* 공유 ON 이고 좌표가 있는 구성원만 지도에 (없으면 안내 상자) */}
+        {pins.length ? <TmapView label={`${g.name} 그룹원 위치 지도`} markers={pins} />
+          : <MapBox><Text style={s.muted}>지도에 표시할 그룹원 위치가 없어요</Text></MapBox>}
         {picking ? (
           <Coupon head="관리자 권한을 넘길 구성원 선택" headIcon="ribbon">
             <Text style={s.muted}>관리자는 권한을 넘긴 뒤에만 탈퇴할 수 있어요.</Text>

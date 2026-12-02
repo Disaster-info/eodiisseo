@@ -4,8 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, ActivityIndicator, ScrollView, Text, TextInput, View, type ScrollViewInstance } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Badge, Btn, Chip, Header, Icon, useLayout, useTheme } from '../../components/ui';
-import { AI_QUESTION_MAX, askGuidance, errText } from '../../data/server';
+import { AppSwitch, Badge, Btn, Chip, Header, Icon, notify, useLayout, useTheme } from '../../components/ui';
+import { AI_QUESTION_MAX, AiConsent, aiConsentApi, askGuidance, errText, useLoad } from '../../data/server';
 
 // retry = 실패한 답의 원래 질문 (다시 시도 버튼으로 같은 질문을 다시 보냄)
 type Msg = { id: number; me: boolean; text: string; sources?: string[]; fallback?: boolean; failed?: boolean; retry?: string };
@@ -18,6 +18,19 @@ export default function ChatScreen() {
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [q, setQ] = useState('');
   const [pending, setPending] = useState(false);
+  // 연속 대화: 서버가 답과 함께 준 대화 ID 를 다음 질문에 붙임. 새 대화를 시작하면 비움
+  const conversation = useRef<string | undefined>(undefined);
+  const session = useRef(0); // 새 대화를 시작한 뒤 도착한 이전 대화의 답은 버림
+  // 외부 AI 처리 동의: 동의해야 질문이 외부 AI 로 전달돼 답을 만듦. 아니면 공식 기본 행동요령만
+  const consentRes = useLoad('ai-consent', aiConsentApi.get);
+  const [consent, setConsent] = useState<AiConsent | null>(null);
+  const [saving, setSaving] = useState(false);
+  const cs = consent ?? consentRes.data;
+  const changeConsent = (on: boolean) => {
+    if (saving) return;
+    setSaving(true);
+    aiConsentApi.set(on).then(setConsent, e => notify(on ? '동의를 저장하지 못했어요' : '동의를 철회하지 못했어요', errText(e))).finally(() => setSaving(false));
+  };
   const scroll = useRef<ScrollViewInstance>(null); // RN 0.88: ref 타입은 컴포넌트가 아닌 인스턴스 타입
   const { bottom } = useSafeAreaInsets();
   const alive = useRef(true); // 화면을 떠난 뒤 도착한 답은 버림
@@ -28,6 +41,7 @@ export default function ChatScreen() {
 
   // 중복 요청 방지: 상태값(pending)은 다음 그리기 때 바뀌어 빠른 연속 탭·Enter 가 둘 다 통과할 수 있음 → ref 로 즉시 막음
   const busy = useRef(false);
+  const newChat = () => { conversation.current = undefined; session.current++; busy.current = false; setPending(false); setMsgs([]); setQ(''); };
   // retryOf = 다시 시도한 실패 답의 id (그 답의 버튼을 없애고, 질문 말풍선은 다시 붙이지 않음)
   const ask = (text: string, retryOf?: number) => {
     const t = text.trim().slice(0, AI_QUESTION_MAX);
@@ -36,10 +50,15 @@ export default function ChatScreen() {
     if (retryOf === undefined) { setMsgs(m => [...m, { id: Date.now(), me: true, text: t }]); setQ(''); }
     else setMsgs(m => m.map(x => (x.id === retryOf ? { ...x, retry: undefined } : x)));
     setPending(true);
+    const mine = session.current;
     // 서버가 공식 자료를 검색해 근거가 있을 때만 AI 답변, 없으면 기본 행동요령(FALLBACK). 응답 제한 60초 (askGuidance)
-    askGuidance(t).then(a => ({ id: Date.now(), me: false, ...a }), e => ({ id: Date.now(), me: false, failed: true, fallback: true, retry: t,
+    askGuidance(t, conversation.current).then(({ conversationId, ...a }) => {
+      if (conversationId && mine === session.current) conversation.current = conversationId;
+      return { id: Date.now(), me: false, ...a };
+    }, e => ({ id: Date.now(), me: false, failed: true, fallback: true, retry: t,
       text: `답변을 받지 못했어요. (${errText(e)})\n위급하면 바로 119에 신고하고 공식 재난문자·방송 안내를 따르세요.` }))
       .then((a: Msg) => {
+        if (mine !== session.current) return; // 그사이 새 대화를 시작함
         busy.current = false;
         if (!alive.current) return;
         setMsgs(m => [...m, a]);
@@ -60,6 +79,28 @@ export default function ChatScreen() {
           <Icon name="information-circle" size={18} color={C.headSub} />
           <Text style={[s.muted, { color: C.headSub, flex: 1, marginTop: 0 }]}>행정안전부·소방청·기상청·산림청 공식 자료를 근거로 AI가 안내해요. 위급하면 바로 신고하세요.</Text>
         </View>
+        {/* 외부 AI 처리 동의 (조회·동의·철회). 확인 전·실패 시에는 동의했다고 보지 않음 */}
+        <View style={[s.card, { gap: 6 }]}>
+          <View style={s.row}>
+            <Icon name="shield-checkmark-outline" size={18} color={C.sub} />
+            <Text style={[s.bold, { flex: 1 }]}>외부 AI 처리 동의</Text>
+            {cs && <AppSwitch accessibilityLabel="외부 AI 처리 동의" value={cs.consented} disabled={saving} onValueChange={changeConsent} />}
+          </View>
+          <Text style={s.small}>
+            {consentRes.loading && !cs ? '동의 상태를 확인하는 중…'
+              : !cs ? `동의 상태를 확인하지 못했어요. 확인 전에는 기본 행동요령만 안내될 수 있어요. (${consentRes.error ?? ''})`
+              : cs.consented ? '동의함 — 질문이 외부 AI로 전달돼 공식 자료를 바탕으로 답을 만들어요. 언제든 끌 수 있어요.'
+              : cs.explicitlyDenied ? '철회함 — 질문을 외부 AI로 보내지 않고 공식 기본 행동요령만 안내해요.'
+              : '아직 동의하지 않음 — 켜면 질문이 외부 AI로 전달돼요. 끄면 공식 기본 행동요령만 안내해요.'}
+          </Text>
+          {cs && !cs.processingEnabled && <Text style={[s.small, { color: C.warning }]}>지금은 서버에서 외부 AI 처리가 꺼져 있어 동의와 관계없이 기본 행동요령으로 안내해요.</Text>}
+          {!cs && !consentRes.loading && <Btn title="다시 확인" icon="refresh" outline color={C.tabOn} onPress={consentRes.reload} />}
+        </View>
+        {msgs.length > 0 && (
+          <View style={[s.row, { justifyContent: 'flex-end' }]}>
+            <Chip text="+ 새 대화 시작" on={false} onPress={newChat} />
+          </View>
+        )}
         {msgs.length === 0 && (
           <View style={[s.row, { flexWrap: 'wrap' }]}>{SUGGEST.map(x => <Chip key={x} text={x} on={false} onPress={() => ask(x)} />)}</View>
         )}

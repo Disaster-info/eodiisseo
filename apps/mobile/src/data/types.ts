@@ -16,12 +16,17 @@ export type Disaster = {
 export const isActive = (d: Pick<Disaster, 'status'>) => d.status === '발생' || d.status === '진행중';
 
 export type Impact = '영향지역 포함' | '영향지역 밖' | '위치정보 미제공' | '판단 불가';
+// 위치 최신성 (서버 locationStatus): 영향 판정과 따로 보여 줌
+export type LocState = '최신' | '오래됨' | '위치 없음' | '공유 안 함' | '확인 불가';
 // updatedAt: 구성원 위치의 서버 갱신 시각(ms). 경과 시간은 보여 줄 때마다 지금 시각으로 계산
-export type Member = { id: string; name: string; admin: boolean; sharing: boolean; lat?: number; lon?: number; updatedAt?: number; impact: Impact };
-export type Group = { id: string; name: string; category: string; code: string; admin: boolean; members: Member[] };
+export type Member = { id: string; name: string; admin: boolean; sharing: boolean; loc?: LocState; lat?: number; lon?: number; updatedAt?: number; impact: Impact };
+// impactNote: 영향 판정을 받지 못한 이유 (없으면 판정 받음). evaluatedAt: 서버 판정 시각(ms)
+export type Group = { id: string; name: string; category: string; code: string; admin: boolean; members: Member[]; impactNote?: string; evaluatedAt?: number };
 
-// distance = 기준 위치에서 직선거리(km). type·capacity·updatedAt 은 상세 조회로 채움 (없으면 비워 둠)
-export type Shelter = { id: string; name: string; addr: string; distance: number; lat: number; lon: number; type?: string; capacity?: number; updatedAt?: string; org?: string };
+// distance = 기준 위치에서 직선거리(km). capacity 는 상세 조회로 채움 (없으면 비워 둠)
+// updatedAt = 제공처가 확인한 시설 수정일, collectedAt = 서버 수집 시각, underground = 지하 여부 (모르면 비워 둠)
+export type Shelter = { id: string; name: string; addr: string; distance: number; lat: number; lon: number; type?: string; capacity?: number; updatedAt?: string; org?: string;
+  collectedAt?: string; underground?: boolean };
 export const MAX_RADIUS = 5; // km, 백엔드 정책값 (SHELTER_MAX_RADIUS_KM)
 
 export const WEATHER_ICON: Record<string, 'sunny' | 'cloudy' | 'rainy' | 'snow' | 'partly-sunny'> = {

@@ -1,10 +1,12 @@
 // 앱 전역 상태 (화면 이동은 expo-router 가 담당). 그룹·관심지역·알림 설정은 서버가 원본, 여기는 그 사본
 import * as Location from 'expo-location';
+import { router } from 'expo-router';
 import { createContext, useCallback, useContext, useEffect, useRef, useState, ReactNode } from 'react';
 import { AppState } from 'react-native';
 import { notify } from '../components/ui';
 import { endSession, logoutSession, restoreSession, setOnSessionExpired, withTimeout } from '../data/api';
-import { Noti, areaApi, fetchGroups, getConsent, notiApi, patchConsent, putLocation, withdrawMember } from '../data/server';
+import { Noti, areaApi, errText, fetchGroups, getConsent, notiApi, patchConsent, putLocation, withdrawMember } from '../data/server';
+import { pushAvailable, registerPush, unregisterPush, watchPush } from '../data/push';
 import { getItem, removeItem, setItem } from '../data/storage';
 import { LatLon, Place, regionOf } from '../data/tmap';
 import { Area, Group, MemberInfo, Provider } from '../data/types';
@@ -21,7 +23,13 @@ async function loadLocPrefs(owner: string): Promise<LocPrefs | null> {
   const raw = await getItem(LOC_KEY).catch(() => null);
   try {
     const p = raw ? (JSON.parse(raw) as LocPrefs | null) : null;
-    return p && typeof p === 'object' && p.owner === owner && typeof p.picked === 'string' ? p : null;
+    if (!p || typeof p !== 'object' || p.owner !== owner || typeof p.picked !== 'string'
+      || typeof p.locConsent !== 'boolean' || typeof p.manualLoc !== 'boolean') return null;
+    // 저장값이 손상돼 장소의 이름·좌표가 이상하면 장소만 버림 (화면에 객체를 그리거나 잘못된 좌표로 요청하지 않게)
+    const pl = p.place;
+    const placeOk = pl && typeof pl === 'object' && typeof pl.name === 'string'
+      && Number.isFinite(pl.lat) && Number.isFinite(pl.lon) && Math.abs(pl.lat) <= 90 && Math.abs(pl.lon) <= 180;
+    return { ...p, place: placeOk ? pl : null };
   } catch {
     return null;
   }
@@ -47,11 +55,14 @@ function useAppState() {
   const [manualLoc, setManualLoc] = useState(false); // 사용자가 기준 위치를 직접 골랐는지 (FS-LOC-003)
   const [place, setPlace] = useState<Place | null>(null); // 장소 검색으로 고른 곳 = 대피 경로·대피소 검색 기준점
   const [rawAreas, setAreas] = useState<Area[]>([]);
+  const [areasState, setAreasState] = useState<Loaded>('loading'); // 관심지역 목록: 받기 전·실패를 '없음'과 구분
   const [regionNames, setRegionNames] = useState<Record<string, string>>({});
   useEffect(() => {
     getItem(REGION_KEY).then(raw => {
       const v = raw ? JSON.parse(raw) : null;
-      if (v && typeof v === 'object' && !Array.isArray(v)) setRegionNames(Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === 'string')) as Record<string, string>);
+      // 예전 앱은 10자리(시·군·구 5자리 + 00000)로 기억 → 서버 코드(5자리, 세종 36110)와 맞게 옮김
+      const key = (k: string) => { const c = /^\d{5}00000$/.test(k) ? k.slice(0, 5) : k; return c === '36' || c === '36000' ? '36110' : c; };
+      if (v && typeof v === 'object' && !Array.isArray(v)) setRegionNames(Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === 'string').map(([k, x]) => [key(k), x])) as Record<string, string>);
     }).catch(() => {});
   }, []);
   /** 관심지역을 등록·변경할 때 고른 지역 이름을 코드와 함께 기억 */
@@ -77,20 +88,28 @@ function useAppState() {
   useEffect(() => { owner.current = memberId; }, [memberId]);
 
   // ── 서버 데이터 다시 받기 (늦게 온 이전 회원 응답은 버림) ──
+  // 같은 회원이라도 먼저 보낸 조회가 늦게 끝나면 최신 변경(이름·공유·삭제) 결과를 덮어쓰므로 마지막 조회만 반영
+  const groupsSeq = useRef(0), areasSeq = useRef(0);
   const reloadGroups = useCallback(async () => {
-    const me = owner.current;
+    const me = owner.current, my = ++groupsSeq.current;
     if (!me) return;
     try {
       const gs = await fetchGroups(me);
-      if (owner.current === me) { setGroups(gs); setGroupsState('ok'); }
+      if (owner.current === me && my === groupsSeq.current) { setGroups(gs); setGroupsState('ok'); }
     } catch {
-      if (owner.current === me) setGroupsState('error');
+      if (owner.current === me && my === groupsSeq.current) setGroupsState('error');
     }
   }, []);
+  // 실패하면 areasState = 'error' (화면이 '관심지역 없음'으로 보이지 않게). 이전 목록은 그대로 두고 오류를 던짐
   const reloadAreas = useCallback(async () => {
-    const me = owner.current;
-    const list = await areaApi.list();
-    if (owner.current === me) setAreas(list);
+    const me = owner.current, my = ++areasSeq.current;
+    try {
+      const list = await areaApi.list();
+      if (owner.current === me && my === areasSeq.current) { setAreas(list); setAreasState('ok'); }
+    } catch (e) {
+      if (owner.current === me && my === areasSeq.current) setAreasState('error');
+      throw e;
+    }
   }, []);
   // 알림 설정: 화면에 먼저 반영하고 서버 결과로 맞춤. 실패하면 서버 값으로 되돌리고 오류를 던짐 (화면이 안내)
   // 빠르게 여러 번 바꿔도 마지막 선택이 남도록 요청을 한 줄로 보내고, 마지막 요청의 응답만 화면에 반영
@@ -110,7 +129,9 @@ function useAppState() {
     });
     notiQueue.current = job;
     return job.then(saved => { if (owner.current === me && my === notiSeq.current) setNotiRaw(saved); },
-      e => { if (owner.current === me) loadNoti(); throw e; }); // 실패하면 서버 값으로 되돌림
+      // 실패하면 서버 값으로 되돌림. 단, 뒤에 다른 변경이 대기 중이면 그 결과가 화면을 맞추므로 되돌리지 않음
+      // (여기서 다시 받으면 순번이 바뀌어 뒤 변경의 성공 결과가 화면에 반영되지 않음)
+      e => { if (owner.current === me && my === notiSeq.current) loadNoti(); throw e; });
   };
   // 로그인하면 이 회원의 서버 데이터를 받음 (운영자는 그룹·관심지역을 쓰지 않음)
   useEffect(() => {
@@ -138,7 +159,9 @@ function useAppState() {
       }
     });
   };
+  const consentEdit = useRef(0); // 사용자가 동의를 바꾼 횟수: 로그인 직후 서버 확인이 그 사이의 최신 선택을 되돌리지 않게
   const setLocConsent = (on: boolean) => {
+    consentEdit.current++;
     setLocConsentRaw(on);
     if (!on) { setGps(null); setGroups(gs => gs.map(g => ({ ...g, members: g.members.map(m => m.id === memberId ? { ...m, sharing: false, lat: undefined, lon: undefined, updatedAt: undefined, impact: '위치정보 미제공' as const } : m) }))); }
     if (memberId) syncConsent(on); // 사용자가 직접 누른 경우에만 호출됨 → 바로 서버에 기록
@@ -147,11 +170,12 @@ function useAppState() {
   // (다른 기기에서 철회했으면 여기서도 끔). 이 기기에서 철회했는데 서버가 아직 동의면 철회만 다시 보냄
   useEffect(() => {
     if (!memberId || needConsent || operator) return;
-    const me = owner.current;
+    const me = owner.current, edit = consentEdit.current;
     consentQueue.current = consentQueue.current.then(async () => {
       if (owner.current !== me) return;
       const server = await getConsent().catch(() => null);
-      if (!server || owner.current !== me) return;
+      // 확인하는 사이 사용자가 직접 바꿨으면 그 선택이 기준 (이 효과가 기억한 옛 값으로 철회를 보내지 않음)
+      if (!server || owner.current !== me || edit !== consentEdit.current) return;
       if (locConsent && !server.consented) { setLocConsentRaw(false); setGps(null); }
       else if (!locConsent && server.consented) syncConsent(false);
     });
@@ -204,7 +228,7 @@ function useAppState() {
 
   // 계정마다 다른 데이터는 로그인·로그아웃 때 비움 (다른 회원의 그룹·관심지역이 보이지 않게)
   const clearAccount = () => {
-    setGroups([]); setGroupsState('loading'); setAreas([]); setNotiRaw(INIT_NOTI); setNotiState('loading'); setLinked([]); setGps(null);
+    setGroups([]); setGroupsState('loading'); setAreas([]); setAreasState('loading'); setNotiRaw(INIT_NOTI); setNotiState('loading'); setLinked([]); setGps(null); setPushState(null);
   };
   // FS-AUTH-001·002: 인증 성공 후 로그인 상태 생성. 이 회원이 이 기기에서 위치 동의에 답했으면 다시 묻지 않음
   // 운영자는 위치 동의를 건너뜀 (내 위치를 쓰지 않음). 기준 위치는 직접 지정
@@ -222,7 +246,35 @@ function useAppState() {
     return true;
   };
   const rename = (name: string) => setMember(m => (m ? { ...m, name } : m)); // ponytail: 이름 변경 API 가 없어 이 기기 화면에만
-  const logout = () => { loginTry.current++; logoutSession(); setMember(null); clearAccount(); }; // 서버 세션 종료 + 저장된 토큰 삭제
+  // 서버 세션 종료 + 저장된 토큰 삭제. 세션을 폐기하기 전에 이 기기의 푸시 등록부터 해지
+  // (진행 중인 등록을 기다린 뒤 DELETE 까지 최대 12초. 실패해도 로그아웃은 진행 — 기기 기록이 남아 같은 계정이면 다음에 다시 해지·갱신)
+  const logout = () => {
+    const attempt = ++loginTry.current;
+    void (async () => {
+      if (memberId) await withTimeout(unregisterPush(memberId), 12000, '기기 등록 해지 시간 초과').catch(() => {});
+      if (loginTry.current !== attempt) return;
+      logoutSession(); setMember(null); clearAccount(); setPushState(null);
+    })();
+  };
+  // 이 기기의 푸시 수신 상태 (서버 알림 설정과 별개): ok = 등록 성공, denied = 기기 알림 권한 거부, error = 등록 실패, null = 확인 전·해당 없음
+  const [pushState, setPushState] = useState<'ok' | 'denied' | 'error' | null>(null);
+  // 알림을 켠 동안: 앱을 열 때마다 최신 FCM 토큰으로 다시 등록(갱신) + 알림 탭 → 재난 상세. 꺼지면 감시 해제 (해지는 알림 화면이 함)
+  const notiOn = notiState === 'ok' && noti.on;
+  useEffect(() => {
+    if (!memberId || operator || !pushAvailable()) return;
+    // 등록·해지를 이 한 곳에서 최신 설정만 따라 처리 (효과가 바뀐 순서대로 실행돼 '끄기 → 켜기'면 DELETE 뒤에 PUT)
+    if (!notiOn) {
+      setPushState(null);
+      if (notiState === 'ok') unregisterPush(memberId).catch(e => notify('이 기기의 알림 등록을 해지하지 못했어요', errText(e)));
+      return;
+    }
+    // 이 계정·이 등록 작업의 결과만 반영 (계정이 바뀌거나 알림을 끈 뒤 도착한 늦은 결과는 버림)
+    let alive = true;
+    setPushState(null);
+    registerPush(memberId).then(r => alive && setPushState(r === 'unavailable' ? null : r), () => alive && setPushState('error'));
+    const stop = watchPush(memberId, id => router.push({ pathname: '/disasters/[id]', params: { id } }));
+    return () => { alive = false; stop(); };
+  }, [memberId, operator, notiOn, notiState]);
   // FS-AUTH-004: 인증 만료 → 재인증 필요 상태
   const expire = () => { loginTry.current++; endSession(); setMember(null); clearAccount(); setLoginNotice('로그인이 만료되었습니다. 다시 로그인해 주세요.'); };
 
@@ -258,7 +310,7 @@ function useAppState() {
 
   return { ready, needConsent, setNeedConsent, member, rename, provider, linked, loginNotice, login, logout, expire,
     noti, notiState, loadNoti, setNoti, locConsent, setLocConsent, location, locState, gpsRegion, myPos, basePos, place, pickLocation, resetToGps, isManual, needLocation,
-    areas, reloadAreas, rememberRegion, groups, groupsState, reloadGroups, withdraw, adminBlockingGroups, theme, setTheme };
+    areas, areasState, reloadAreas, rememberRegion, groups, groupsState, reloadGroups, withdraw, adminBlockingGroups, theme, setTheme, pushState, setPushState };
 }
 
 const Ctx = createContext<ReturnType<typeof useAppState> | null>(null);

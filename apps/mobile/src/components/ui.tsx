@@ -318,11 +318,16 @@ export const STALE_MIN = 5;
 // 오래된 위치로는 영향상태를 확정하지 않음 → '판단 불가' 로 취급 (요약·정렬용)
 /** 위치 갱신 시각(ms) → 지금까지 몇 분. 없으면 undefined (보여 줄 때마다 계산해 시간이 지나면 늘어남) */
 export const ageMin = (at?: number) => (at === undefined ? undefined : Math.max(0, Math.floor((Date.now() - at) / 60000)));
-export const knownImpact = (m: { impact: Impact; updatedAt?: number }): Impact =>
-  (ageMin(m.updatedAt) ?? 0) > STALE_MIN && (m.impact === '영향지역 포함' || m.impact === '영향지역 밖') ? '판단 불가' : m.impact;
-export const freshness = (at?: number) => {
+// 서버가 위치를 오래됐다고 표시(loc '오래됨')했거나 기기 시계로도 오래됐으면 오래된 위치
+export const staleLoc = (m: { updatedAt?: number; loc?: string }) => m.loc === '오래됨' || (ageMin(m.updatedAt) ?? 0) > STALE_MIN;
+export const knownImpact = (m: { impact: Impact; updatedAt?: number; loc?: string }): Impact =>
+  staleLoc(m) && (m.impact === '영향지역 포함' || m.impact === '영향지역 밖') ? '판단 불가' : m.impact;
+// 위치 최신성 문구 (영향 판정과 따로). loc = 서버 locationStatus
+export const freshness = (at?: number, loc?: string) => {
+  if (loc === '위치 없음') return '공유 중 · 아직 받은 위치 없음';
+  if (loc === '확인 불가') return '위치 상태 확인 불가';
   const min = ageMin(at);
-  return min === undefined ? '위치 없음' : min <= STALE_MIN ? `${min}분 전 · 최신` : `${min}분 전 · 오래된 위치`;
+  return min === undefined ? '위치 없음' : staleLoc({ updatedAt: at, loc }) ? `${min}분 전 · 오래된 위치` : `${min}분 전 · 최신`;
 };
 
 // 글자 단계: display 34(큰 숫자) · h1 30 · h2 20 · section/body/bold 17 · muted 15 · small 13 (하한). 시스템 글자 크기 설정에 따라 함께 커짐

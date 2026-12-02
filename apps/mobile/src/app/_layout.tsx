@@ -68,6 +68,7 @@ function Navigator({ dark }: { dark: boolean }) {
           <Stack.Protected guard={!needLocation}>
             <Stack.Screen name="disasters/index" />
             <Stack.Screen name="disasters/[id]" />
+            <Stack.Screen name="official/[id]" />
             <Stack.Screen name="route/[id]" />
             {/* 운영자: 개인용 안심그룹은 숨김, 운영 공지는 운영자만 */}
             <Stack.Protected guard={!member?.operator}>
