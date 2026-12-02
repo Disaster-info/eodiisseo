@@ -4,8 +4,9 @@ import * as Clipboard from 'expo-clipboard';
 import { router } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { Pressable, Text, TextInput, View } from 'react-native';
+import { TmapView } from '../../components/map';
 import { Coupon, Field, MONO, Perf, Stamp } from '../../components/ticket';
-import { AppSwitch, Btn, Chip, Header, Icon, MapBox, Page, STALE_MIN, ageMin, confirm, freshness, impactColor, knownImpact, notify, useTheme } from '../../components/ui';
+import { AppSwitch, Btn, Chip, Header, Icon, MapBox, Page, confirm, freshness, staleLoc, impactColor, knownImpact, notify, useTheme } from '../../components/ui';
 import { errText, groupApi } from '../../data/server';
 import { CATEGORIES, IMPACT_ICON, Impact, Member } from '../../data/types';
 import { useApp } from '../../store/AppContext';
@@ -30,6 +31,14 @@ export default function GroupDetailScreen({ id }: { id: string }) {
   }, [copied]);
   const g = groups.find(x => x.id === id);
   const me = g?.members.find(m => m.id === member?.id);
+  // 모의 재난 판정은 만료 시각이 지나면 숨김: 화면을 열어 둔 채여도 가장 가까운 만료 시각에 다시 그림
+  const [now, setNow] = useState(Date.now);
+  const nextExpiry = Math.min(...(g?.members ?? []).map(m => (m.demo && m.demo.until > now ? m.demo.until : Infinity)));
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const t = setTimeout(() => setNow(Date.now()), Math.max(0, nextExpiry - Date.now()) + 50);
+    return () => clearTimeout(t);
+  }, [nextExpiry]);
   if (!g || !me) return <View style={s.fill}><Header title="그룹" /><Text style={s.center}>{groupsState === 'loading' ? '그룹 정보를 불러오는 중…' : groupsState === 'error' ? '그룹 정보를 불러오지 못했어요.' : '그룹을 찾을 수 없습니다.'}</Text></View>;
 
   // 탈퇴 후 이 화면을 닫음. 주소로 바로 열어 뒤로 갈 화면이 없으면 그룹 목록으로
@@ -64,6 +73,8 @@ export default function GroupDetailScreen({ id }: { id: string }) {
     () => run('권한을 넘기지 못했어요', () => groupApi.transfer(id, m.id), () => { setManaging(false); setEdit(null); })); // 권한을 넘기면 관리·수정 모드 종료
   // 관리 모드는 관리자이고 나 말고 구성원이 있을 때만 (권한을 잃거나 혼자 남으면 버튼이 사라짐)
   const canManage = me.admin && g.members.length > 1;
+  const pins = g.members.filter(m => m.sharing && Number.isFinite(m.lat) && Number.isFinite(m.lon))
+    .map(m => ({ lat: m.lat!, lon: m.lon!, title: m.name, me: m.id === me.id }));
   const managingNow = managing && canManage;
   // ponytail: 백엔드에 '권한 이전 + 탈퇴' 한 번에 하는 API 가 없어 두 번 요청. 이전 후 탈퇴가 실패하면 일반 구성원으로 남음 (안내함)
   const transferAndLeave = (m: Member) => confirm('권한 이전 후 탈퇴', `${m.name}님에게 관리자 권한을 넘기고 탈퇴할까요?`, '탈퇴',
@@ -121,14 +132,23 @@ export default function GroupDetailScreen({ id }: { id: string }) {
             <Field label="확인 필요" value={`${check}명`} mono />
           </View>
           <Perf />
+          {/* 영향 판정을 받지 못했으면 이유를 먼저 (모두 '판단 불가'로 보이는 까닭). 판정을 받았으면 판정 시각 */}
+          {g.impactNote ? (
+            <View style={[s.row, { marginBottom: 6, alignItems: 'flex-start' }]}>
+              <Icon name="help-circle" size={16} color={C.warning} />
+              <Text style={[s.small, { flex: 1, color: C.warning, fontWeight: '700' }]}>{g.impactNote} 그룹원의 안전 여부는 직접 확인하세요.</Text>
+            </View>
+          ) : g.evaluatedAt !== undefined && (
+            <Text style={[s.small, { marginBottom: 4 }]}>재난 영향 판정 {new Date(g.evaluatedAt).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })} 기준 · 포함이 아니면 “판단 불가”로 표시해요 (안전을 뜻하지 않아요)</Text>
+          )}
           <View style={[s.row, { marginBottom: 2 }]}>
-            <Text style={[s.small, { flex: 1 }]}>구성원 · 위험한 순 · 마지막 위치</Text>
-            <Text style={s.small}>상태</Text>
+            <Text style={[s.small, { flex: 1 }]}>구성원 · 위험한 순 · 위치 최신성</Text>
+            <Text style={s.small}>영향 판정</Text>
           </View>
           {sorted.map((m, n) => {
             const k = knownImpact(m);
             // 오래된 위치로는 영향상태를 확정하지 않음
-            const old = (ageMin(m.updatedAt) ?? 0) > STALE_MIN && (m.impact === '영향지역 포함' || m.impact === '영향지역 밖');
+            const old = staleLoc(m) && (m.impact === '영향지역 포함' || m.impact === '영향지역 밖');
             const vague = k === '판단 불가' || k === '위치정보 미제공';
             return (
               <View key={m.id} style={[s.row, { paddingVertical: 10, gap: 10 }, n > 0 && s.divTop]}>
@@ -137,8 +157,18 @@ export default function GroupDetailScreen({ id }: { id: string }) {
                     <Text style={[s.bold, { fontWeight: '900' }]}>{m.name}</Text>
                     {m.admin && <><Icon name="ribbon" size={16} color={C.warning} /><Text style={s.small}>관리자</Text></>}
                   </View>
-                  <Text style={[s.muted, { marginTop: 0 }]}>{m.sharing ? freshness(m.updatedAt) : '위치공유 OFF'}</Text>
+                  {/* 위치 API 실패면 공유 여부를 모름 → 'OFF'라고 하지 않음 */}
+                  <Text style={[s.muted, { marginTop: 0 }]}>{m.sharing ? freshness(m.updatedAt, m.loc) : m.loc === '확인 불가' ? '위치공유 상태 확인 불가' : '위치공유 OFF'}</Text>
                   {old && <Text style={[s.small, { color: C.warning }]}>{m.impact} · 오래된 위치 기준, 확인 필요</Text>}
+                  {/* 판단 불가·위치정보 미제공이면 서버가 알려 준 판정 제한 사유 */}
+                  {vague && !!m.impactWhy && <Text style={[s.small, { color: C.warning }]}>{m.impactWhy}</Text>}
+                  {/* 모의 재난(시연용) 판정: 위 실제 판정·오른쪽 도장과 별개. 대상 지역 밖도 안전 표시(초록)로 칠하지 않음 */}
+                  {m.demo && m.demo.until > now && (
+                    <View style={[s.row, { gap: 4, alignItems: 'flex-start' }]}>
+                      <Icon name="flask-outline" size={14} color={m.demo.inside ? C.danger : C.sub} />
+                      <Text style={[s.small, { flex: 1, color: m.demo.inside ? C.danger : C.sub, fontWeight: m.demo.inside ? '700' : '400' }]}>{m.demo.text}</Text>
+                    </View>
+                  )}
                 </View>
                 {/* 관리 모드: 상태 도장 자리에 동작 버튼 (나 자신은 그대로 도장). 제외·권한 이전은 확인 후 처리 */}
                 {managingNow && m.id !== me.id ? (
@@ -188,11 +218,14 @@ export default function GroupDetailScreen({ id }: { id: string }) {
           <View style={s.row}>
             <Icon name="navigate-circle-outline" size={22} color={C.tabOn} />
             <Text style={[s.bold, { flex: 1 }]}>내 위치 공유</Text>
-            <AppSwitch accessibilityLabel="내 위치 공유" value={me.sharing} onValueChange={toggleShare} />
+            {/* 공유 상태를 받지 못했으면 스위치를 막음 (꺼진 것처럼 보이는 스위치를 눌러 의도와 다르게 바꾸지 않게) */}
+            <AppSwitch accessibilityLabel="내 위치 공유" value={me.sharing} onValueChange={toggleShare} disabled={me.loc === '확인 불가'} />
           </View>
-          <Text style={s.muted}>OFF 시 즉시 그룹원에게 위치 제공이 중단됩니다.</Text>
+          <Text style={s.muted}>{me.loc === '확인 불가' ? '위치공유 상태를 받지 못했어요. 화면을 다시 불러온 뒤 바꿔 주세요.' : 'OFF 시 즉시 그룹원에게 위치 제공이 중단됩니다.'}</Text>
         </Coupon>
-        <MapBox><Text style={s.muted}>그룹원 위치 지도 (공유 ON 구성원만 표시)</Text></MapBox>
+        {/* 공유 ON 이고 좌표가 있는 구성원만 지도에 (없으면 안내 상자) */}
+        {pins.length ? <TmapView label={`${g.name} 그룹원 위치 지도`} markers={pins} />
+          : <MapBox><Text style={s.muted}>지도에 표시할 그룹원 위치가 없어요</Text></MapBox>}
         {picking ? (
           <Coupon head="관리자 권한을 넘길 구성원 선택" headIcon="ribbon">
             <Text style={s.muted}>관리자는 권한을 넘긴 뒤에만 탈퇴할 수 있어요.</Text>

@@ -1,5 +1,5 @@
 // 공통 UI 컴포넌트 + 스타일
-import { ComponentProps, ReactNode, createContext, useContext, useState } from 'react';
+import { ComponentProps, ReactNode, createContext, useContext, useState, useSyncExternalStore } from 'react';
 import { ActionSheetIOS, Alert, Modal, Platform, Pressable, PressableProps, ScrollViewProps, StyleSheet, Switch, SwitchProps, Text, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@react-native-vector-icons/ionicons';
 import { Stack } from 'expo-router';
@@ -77,14 +77,59 @@ export const AppThemeProvider = ({ dark, children }: { dark: boolean; children: 
   <ThemeCtx.Provider value={dark ? THEMES.dark : THEMES.light}>{children}</ThemeCtx.Provider>;
 export const useTheme = () => useContext(ThemeCtx);
 
-// Alert 의 버튼은 웹에서 동작하지 않아서 웹은 window.confirm/alert 로 대체
+// 확인·알림 대화상자. 앱은 시스템 Alert, 웹은 앱 안 대화상자(DialogHost)
+// 웹에서 window.confirm/alert 를 쓰지 않는 이유: 앱 내장 브라우저·카카오톡 인앱 브라우저 등은 대화상자를 막아
+// confirm 이 창도 없이 바로 '취소'를 돌려줌(로그아웃·탈퇴·그룹 나가기 등이 아무 반응 없이 안 됨), alert 는 아무것도 안 보임
+// 요청은 줄을 세워 하나씩 보여 줌 (연달아 난 오류도 잃지 않음). 화면을 옮겨도 루트의 DialogHost 가 계속 보여 줌
+type Dialog = { id: number; title: string; message: string; ok?: { text: string; onOk: () => void } };
+let dialogs: Dialog[] = [];
+let dialogSeq = 0;
+const dialogSubs = new Set<() => void>();
+const emitDialogs = () => dialogSubs.forEach(f => f());
+const pushDialog = (d: Omit<Dialog, 'id'>) => { dialogs = [...dialogs, { ...d, id: ++dialogSeq }]; emitDialogs(); };
+const closeDialog = (id: number) => { dialogs = dialogs.filter(d => d.id !== id); emitDialogs(); };
+
+/** 확인 후 실행: '확인'을 누를 때만 onOk 를 한 번 실행 (취소·닫기·Esc 는 실행 안 함) */
 export function confirm(title: string, message: string, okText: string, onOk: () => void) {
-  if (Platform.OS === 'web') { if (window.confirm(`${title}\n\n${message}`)) onOk(); return; }
+  if (Platform.OS === 'web') return pushDialog({ title, message, ok: { text: okText, onOk } });
   Alert.alert(title, message, [{ text: '취소', style: 'cancel' }, { text: okText, style: 'destructive', onPress: onOk }]);
 }
+/** 알림: 사용자가 닫을 때까지 보여 줌 */
 export function notify(title: string, message = '') {
-  if (Platform.OS === 'web') window.alert(message ? `${title}\n\n${message}` : title);
-  else Alert.alert(title, message);
+  if (Platform.OS === 'web') return pushDialog({ title, message });
+  Alert.alert(title, message);
+}
+
+/** 웹 전용 앱 안 대화상자. 루트 레이아웃에 한 번만 둠 (앱은 시스템 Alert 를 쓰므로 아무것도 그리지 않음) */
+export function DialogHost() {
+  const { C, s } = useTheme();
+  const d = useSyncExternalStore(f => { dialogSubs.add(f); return () => { dialogSubs.delete(f); }; }, () => dialogs[0]);
+  if (Platform.OS !== 'web' || !d) return null;
+  const ok = () => { closeDialog(d.id); d.ok?.onOk(); };
+  const btn = { flex: 1, minHeight: 46, borderRadius: 10, justifyContent: 'center' as const, alignItems: 'center' as const };
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={() => closeDialog(d.id)}>
+      <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'center', alignItems: 'center', padding: 20 }}>
+        <View role="alertdialog" aria-modal aria-label={d.title}
+          style={{ width: '100%', maxWidth: 420, backgroundColor: C.card, borderRadius: 16, padding: 20, gap: 10 }}>
+          <Text style={[s.bold, { fontSize: 18 }]}>{d.title}</Text>
+          {!!d.message && <Text style={[s.muted, { color: C.text }]}>{d.message}</Text>}
+          <View style={[s.row, { gap: 8, marginTop: 8 }]}>
+            {d.ok && (
+              <Pressable onPress={() => closeDialog(d.id)} accessibilityRole="button" accessibilityLabel="취소"
+                style={({ pressed }) => [btn, { borderWidth: 1, borderColor: C.border }, pressed && s.pressed]}>
+                <Text style={[s.bold, { color: C.sub }]}>취소</Text>
+              </Pressable>
+            )}
+            <Pressable onPress={ok} accessibilityRole="button" accessibilityLabel={d.ok ? d.ok.text : '확인'}
+              style={({ pressed }) => [btn, { backgroundColor: C.primary }, pressed && s.pressed]}>
+              <Text style={{ color: '#FFFFFF', fontWeight: '800', fontSize: 16 }}>{d.ok ? d.ok.text : '확인'}</Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
 }
 
 // 행마다 붙는 보조 동작(이름 변경·삭제 등)을 '…' 버튼 하나로 모음. 작은 글자 링크를 나란히 두지 않음
@@ -318,11 +363,16 @@ export const STALE_MIN = 5;
 // 오래된 위치로는 영향상태를 확정하지 않음 → '판단 불가' 로 취급 (요약·정렬용)
 /** 위치 갱신 시각(ms) → 지금까지 몇 분. 없으면 undefined (보여 줄 때마다 계산해 시간이 지나면 늘어남) */
 export const ageMin = (at?: number) => (at === undefined ? undefined : Math.max(0, Math.floor((Date.now() - at) / 60000)));
-export const knownImpact = (m: { impact: Impact; updatedAt?: number }): Impact =>
-  (ageMin(m.updatedAt) ?? 0) > STALE_MIN && (m.impact === '영향지역 포함' || m.impact === '영향지역 밖') ? '판단 불가' : m.impact;
-export const freshness = (at?: number) => {
+// 서버가 위치를 오래됐다고 표시(loc '오래됨')했거나 기기 시계로도 오래됐으면 오래된 위치
+export const staleLoc = (m: { updatedAt?: number; loc?: string }) => m.loc === '오래됨' || (ageMin(m.updatedAt) ?? 0) > STALE_MIN;
+export const knownImpact = (m: { impact: Impact; updatedAt?: number; loc?: string }): Impact =>
+  staleLoc(m) && (m.impact === '영향지역 포함' || m.impact === '영향지역 밖') ? '판단 불가' : m.impact;
+// 위치 최신성 문구 (영향 판정과 따로). loc = 서버 locationStatus
+export const freshness = (at?: number, loc?: string) => {
+  if (loc === '위치 없음') return '공유 중 · 아직 받은 위치 없음';
+  if (loc === '확인 불가') return '위치 상태 확인 불가';
   const min = ageMin(at);
-  return min === undefined ? '위치 없음' : min <= STALE_MIN ? `${min}분 전 · 최신` : `${min}분 전 · 오래된 위치`;
+  return min === undefined ? '위치 없음' : staleLoc({ updatedAt: at, loc }) ? `${min}분 전 · 오래된 위치` : `${min}분 전 · 최신`;
 };
 
 // 글자 단계: display 34(큰 숫자) · h1 30 · h2 20 · section/body/bold 17 · muted 15 · small 13 (하한). 시스템 글자 크기 설정에 따라 함께 커짐

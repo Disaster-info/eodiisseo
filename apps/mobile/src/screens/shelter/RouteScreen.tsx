@@ -19,6 +19,7 @@ type Mode = 'me' | 'member';
 
 // 그룹원을 출발지로 쓸 수 없는 이유 (null = 가능). 공유 꺼짐·오래된 위치·대피소에서 너무 멀면 안내하지 않음
 function blockReason(m: Member, to: LatLon): string | null {
+  if (!m.sharing && m.loc === '확인 불가') return '위치 상태 확인 불가';
   if (!m.sharing || m.lat === undefined || m.lon === undefined) return '위치 공유 꺼짐';
   const min = ageMin(m.updatedAt);
   if (min === undefined) return '위치 갱신 시각 없음';
