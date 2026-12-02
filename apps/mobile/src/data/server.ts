@@ -1,7 +1,8 @@
 // 백엔드 API (develop 브랜치 backend/) 호출 + 응답을 화면 타입(types.ts)으로 변환
 // 성공 응답은 감싸지 않은 DTO, 오류는 { code, message, traceId } (ErrorBody)
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from './api';
+import { api, sessionAccount } from './api';
+import { createReadPool } from './readPool';
 import { LatLon, Route, coordsOf } from './tmap';
 import { Area, Disaster, DisasterType, Group, Impact, Level, LocState, Member, Shelter, Status } from './types';
 
@@ -78,16 +79,24 @@ const PAGE = 100, MAX_PAGES = 20;
  * 재난 조회가 안 될 때 이유 (서버 오류 코드 → 종류). 어느 쪽이든 '경보 없음'으로 보이면 안 됨
  *   failed = 조회·수집 실패, unverified = 공식 재난정보 수집 범위를 확인하지 못함, stale = 마지막 수집이 오래됨
  */
-export type DisasterProblem = 'failed' | 'unverified' | 'stale';
+export type DisasterProblem = 'failed' | 'unverified' | 'stale' | 'partial' | 'notStarted';
 const DISASTER_PROBLEM: Record<string, [DisasterProblem, string]> = {
   DISASTER_COLLECTION_STALE: ['stale', '공식 재난정보가 최근에 수집되지 않아 지금 상황을 확인할 수 없어요.'],
   DISASTER_COVERAGE_UNVERIFIED: ['unverified', '공식 재난정보를 어디까지 수집했는지 확인하지 못했어요.'],
-  DISASTER_COLLECTION_PARTIAL: ['unverified', '공식 재난정보가 일부만 수집돼 전체 상황을 확인할 수 없어요.'],
-  DISASTER_COLLECTION_NOT_STARTED: ['unverified', '공식 재난정보 수집이 아직 시작되지 않았어요.'],
+  DISASTER_COLLECTION_PARTIAL: ['partial', '공식 재난정보가 일부만 수집돼 전체 상황을 확인할 수 없어요.'],
+  DISASTER_COLLECTION_NOT_STARTED: ['notStarted', '공식 재난정보 수집이 아직 시작되지 않았어요.'],
   DISASTER_COLLECTION_FAILED: ['failed', '공식 재난정보 수집에 실패했어요.'],
 };
 export const disasterProblem = (code?: string): DisasterProblem => (code && DISASTER_PROBLEM[code]?.[0]) || 'failed';
-const disasterCall = (path: string) => call<{ disasters: RawDisaster[]; dataStatus?: string | null }>(path).catch(e => {
+const readPool = createReadPool();
+export const readDisasterData = <T>(path: string, force = false) => {
+  const scope = sessionAccount();
+  return readPool(scope, path, () => {
+    if (scope !== sessionAccount()) throw new ApiError('세션이 변경되었어요.', 401);
+    return call<T>(path);
+  }, force);
+};
+const disasterCall = (path: string, force = false) => readDisasterData<{ disasters: RawDisaster[]; dataStatus?: string | null }>(path, force).catch(e => {
   const known = e instanceof ApiError && e.code ? DISASTER_PROBLEM[e.code] : undefined;
   throw known ? new ApiError(known[1], e.status, e.code) : e;
 });
@@ -96,13 +105,15 @@ const disasterCall = (path: string) => call<{ disasters: RawDisaster[]; dataStat
  * 백엔드 값: LATEST · STALE_OR_UNVERIFIED(최신 아님 또는 범위 미확인) · PARTIAL_COVERAGE(일부 범위만 확인)
  */
 const checkOf = (dataStatus?: string | null): DisasterProblem | null =>
-  dataStatus === 'LATEST' ? null : dataStatus === 'PARTIAL_COVERAGE' ? 'unverified' : 'stale';
+  dataStatus === 'LATEST' ? null : dataStatus === 'PARTIAL_COVERAGE' ? 'partial' : 'stale';
 const worse = (a: DisasterProblem | null, b: DisasterProblem | null) => (a === 'unverified' || b === 'unverified' ? 'unverified' : a ?? b);
-async function allPages(type: string | undefined, status: string): Promise<{ rows: RawDisaster[]; check: DisasterProblem | null }> {
+async function allPages(type: string | undefined, status: string, force: boolean): Promise<{ rows: RawDisaster[]; check: DisasterProblem | null }> {
   const rows: RawDisaster[] = [];
+  const scope = sessionAccount();
   let check: DisasterProblem | null = null;
   for (let page = 0; page < MAX_PAGES; page++) {
-    const r = await disasterCall(`/api/v1/disasters?${q({ type, status, page, size: PAGE })}`);
+    const r = await disasterCall(`/api/v1/disasters?${q({ type, status, page, size: PAGE })}`, force);
+    if (scope !== sessionAccount()) throw new ApiError('세션이 변경되었어요.', 401);
     rows.push(...(r.disasters ?? []));
     check = worse(check, checkOf(r.dataStatus));
     if ((r.disasters ?? []).length < PAGE) return { rows, check };
@@ -111,10 +122,10 @@ async function allPages(type: string | undefined, status: string): Promise<{ row
 }
 // 재난 목록 화면용: 상태별로 page 번째 묶음(size 개)만 받음 → 아래로 내리면 다음 묶음. more = 다음 묶음이 더 있을 수 있음
 // (홈 화면은 영향 판단에 전체가 필요해 fetchDisasters 로 모두 받음)
-export async function fetchDisasterPage(opt: { type?: DisasterType; ended?: boolean }, page: number, size = 20): Promise<{ items: Disaster[]; more: boolean; check: DisasterProblem | null }> {
+export async function fetchDisasterPage(opt: { type?: DisasterType; ended?: boolean }, page: number, size = PAGE, force = false): Promise<{ items: Disaster[]; more: boolean; check: DisasterProblem | null }> {
   const type = opt.type ? TYPE_CODE[opt.type] : undefined;
   const statuses = opt.ended ? ['ENDED', 'LIFTED'] : ['OCCURRED', 'ONGOING'];
-  const { ok: got, miss } = settled(await Promise.allSettled(statuses.map(status => disasterCall(`/api/v1/disasters?${q({ type, status, page, size })}`))));
+  const { ok: got, miss } = settled(await Promise.allSettled(statuses.map(status => disasterCall(`/api/v1/disasters?${q({ type, status, page, size })}`, force))));
   const rows = got.map(r => r.disasters ?? []);
   return { items: rows.flat().map(toDisaster).filter((d): d is Disaster => !!d), more: rows.some(r => r.length === size),
     check: got.map(r => checkOf(r.dataStatus)).reduce(worse, miss) };
@@ -131,10 +142,10 @@ function settled<T>(got: PromiseSettledResult<T>[]): { ok: T[]; miss: DisasterPr
   return { ok, miss: bad.map(e => disasterProblem(e instanceof ApiError ? e.code : undefined)).reduce<DisasterProblem | null>(worse, null) };
 }
 /** list = 재난, check = 받은 자료가 '최신·전체 범위 확인'이 아니면 그 이유 (그때는 '경보 없음'을 단정하지 않음) */
-export async function fetchDisasters(opt: { type?: DisasterType; ended?: boolean } = {}): Promise<{ list: Disaster[]; check: DisasterProblem | null }> {
+export async function fetchDisasters(opt: { type?: DisasterType; ended?: boolean } = {}, force = false): Promise<{ list: Disaster[]; check: DisasterProblem | null }> {
   const type = opt.type ? TYPE_CODE[opt.type] : undefined;
   const statuses = opt.ended ? ['ENDED', 'LIFTED'] : ['OCCURRED', 'ONGOING'];
-  const { ok: pages, miss } = settled(await Promise.allSettled(statuses.map(status => allPages(type, status))));
+  const { ok: pages, miss } = settled(await Promise.allSettled(statuses.map(status => allPages(type, status, force))));
   // 상태별로 따로 받는 사이 상태가 바뀌면(발생→진행중) 같은 재난이 두 번 올 수 있어 id 로 하나만 남김
   const byId = new Map(pages.flatMap(p => p.rows).map(r => [r.disasterId, r]));
   return { list: [...byId.values()].map(toDisaster).filter((d): d is Disaster => !!d), check: pages.map(p => p.check).reduce(worse, miss) };
@@ -495,26 +506,35 @@ export const opsApi = {
  * 화면에서 비동기 조회: { data, error, loading, reload }. key 가 바뀌면 다시 조회하고, 늦게 온 이전 결과는 버림
  * key = null 이면 조회하지 않음 (조회 조건이 아직 없을 때)
  */
-export function useLoad<T>(key: string | null, load: () => Promise<T>) {
+export function useLoad<T>(inputKey: string | null, load: (force?: boolean) => Promise<T>, keepOnError = false,
+  reconcile?: (next: T, previous: T) => T) {
+  const account = sessionAccount();
+  const key = inputKey === null ? null : `${account}|${inputKey}`;
   // code = 실패 시 서버 오류 코드 (화면이 실패 종류를 구분할 때)
   const [state, setState] = useState<{ key: string; data?: T; error?: string; code?: string } | null>(null);
   const loadRef = useRef(load);
   useEffect(() => { loadRef.current = load; });
   const seq = useRef(0); // 가장 최근 요청 번호: 화면을 떠났거나 더 새 요청이 있으면 결과를 버림
-  const run = useCallback((k: string) => {
+  const run = useCallback((k: string, force = false) => {
     const my = ++seq.current;
-    return loadRef.current().then(data => { if (my === seq.current) setState({ key: k, data }); },
-      e => { if (my === seq.current) setState({ key: k, error: errText(e), code: e instanceof ApiError ? e.code : undefined }); });
-  }, []);
+    const scope = sessionAccount();
+    const current = () => my === seq.current && scope === sessionAccount();
+    return loadRef.current(force).then(data => { if (current()) setState(prev => ({ key: k,
+      data: reconcile && prev?.key === k && prev.data !== undefined ? reconcile(data, prev.data) : data })); },
+    e => { if (current()) setState(prev => ({ key: k,
+      data: keepOnError && prev?.key === k && (!(e instanceof ApiError) || ![401, 403].includes(e.status)) ? prev.data : undefined,
+      error: errText(e), code: e instanceof ApiError ? e.code : undefined })); });
+  }, [keepOnError, reconcile]);
   useEffect(() => {
     if (key !== null) run(key);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 일부러 지금 번호를 올려 진행 중인 요청을 무효화함
     return () => { seq.current++; };
   }, [key, run]);
   /** 같은 조건으로 다시 조회 (끝나면 resolve). 다시 받는 동안 이전 결과를 그대로 보여 줌 */
-  const reload = useCallback(() => (key === null ? Promise.resolve() : run(key)), [key, run]);
+  const reload = useCallback(() => (key === null ? Promise.resolve() : run(key, true)), [key, run]);
+  const refreshIfDue = useCallback(() => (key === null ? Promise.resolve() : run(key)), [key, run]);
   const mine = state?.key === key ? state : null; // 다른 조건의 결과는 보여 주지 않음
-  return { data: mine?.data, error: mine?.error, code: mine?.code, loading: key !== null && !mine, reload };
+  return { data: mine?.data, error: mine?.error, code: mine?.code, loading: key !== null && !mine, reload, refreshIfDue };
 }
 
 /**

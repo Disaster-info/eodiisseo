@@ -1,16 +1,18 @@
 // 공식 발표 (실제 재난 사건과 구분): 기상청 지진정보·기상특보, 행정안전부 긴급재난문자, 산림청 산불 위험예보
 // 백엔드: GET /api/v1/dashboard 의 officialFeeds(전국 요약) + /api/v1/disasters/official-notices · disaster-messages · wildfire-risk
 // 원칙: 출처별 조회 상태(최신·오래됨·범위 미확인·실패)를 정상 빈 결과와 구분. 수신 지역 배정은 참고용 (영향권·푸시 수신자를 확정하지 않음)
-import { ApiError, call, errText, stamp } from './server';
+import { ApiError, call, errText, readDisasterData, stamp } from './server';
 
 // 출처별 상태. 목록이 비어 있고 상태가 latest 일 때만 '발표 없음'
-export type FeedState = 'latest' | 'stale' | 'unverified' | 'failed' | 'inactive' | 'unsupported';
+export type FeedState = 'latest' | 'stale' | 'unverified' | 'failed' | 'inactive' | 'unsupported' | 'notStarted' | 'loading' | 'partial';
 export const FEED_LABEL: Record<FeedState, string> = {
   latest: '최신', stale: '최신 아님', unverified: '수집 범위 미확인', failed: '조회 실패', inactive: '수집 꺼짐', unsupported: '서버 미지원',
+  notStarted: '수집 시작 전', loading: '수집 중', partial: '일부만 수집',
 };
 // 공지(지진·특보) dataStatus · 재난문자 collectionStatus → 상태. 모르는 값은 '범위 미확인' (정상으로 보이지 않게)
 const STATE: Record<string, FeedState> = {
-  LATEST: 'latest', RECENT_SUCCESS: 'latest', STALE: 'stale', COVERAGE_UNVERIFIED: 'unverified', NOT_STARTED: 'unverified', RUNNING: 'unverified',
+  LATEST: 'latest', RECENT_SUCCESS: 'latest', STALE: 'stale', COVERAGE_UNVERIFIED: 'unverified', NOT_STARTED: 'notStarted', RUNNING: 'loading',
+  PARTIAL: 'partial', PARTIAL_COVERAGE: 'partial',
   FAILED: 'failed', UNAVAILABLE: 'failed', INACTIVE: 'inactive',
 };
 const stateOf = (v?: string | null): FeedState => (v && STATE[v]) || 'unverified';
@@ -27,6 +29,9 @@ export type OfficialItem = {
   sourceUrl?: string;
 };
 export type Feed = { state: FeedState; items: OfficialItem[]; basis?: string; more?: boolean };
+export const retainPreviousFeed = (next: Feed, previous: Feed): Feed =>
+  ['failed','stale','unverified'].includes(next.state) && !next.items.length && previous.items.length
+    ? { ...next, state: 'stale', items: previous.items, basis: previous.basis, more: false } : next;
 
 // 기상청 시각 202612011000 → '12-01 10:00'
 const kma = (v: unknown) => {
@@ -83,7 +88,10 @@ const items = (rows: unknown) => (Array.isArray(rows) ? rows : []).map(toItem).f
 const span = (r: Raw) => (r.fromDay && r.toDay ? `${String(r.fromDay).slice(5)} ~ ${String(r.toDay).slice(5)} 발표분` : undefined);
 
 /** 공지 묶음(지진·특보) 응답 → Feed. 서버가 dataStatus 만 준 경우(출처 오류)도 처리 */
-const noticeFeed = (r: Raw | undefined): Feed => (!r ? { state: 'failed', items: [] } : { state: stateOf(r.dataStatus), items: items(r.notices), basis: span(r) });
+const noticeFeed = (r: Raw | undefined): Feed => (!r ? { state: 'failed', items: [] } : {
+  state: stateOf(r.dataStatus), items: items(r.notices),
+  basis: [r.organization, span(r), r.lastCollectedAt && `마지막 수집 ${stamp(r.lastCollectedAt)}`].filter(Boolean).join(' · ') || undefined,
+});
 // 재난문자: 수집이 최근 성공이어도 서버가 수집 범위(coverage)를 확인하지 못했다고 하면 '범위 미확인' (빈 목록을 '발표 없음'으로 단정하지 않게)
 const messageState = (r: Raw): FeedState => {
   const s = stateOf(r.collectionStatus ?? r.dataStatus);
@@ -139,13 +147,20 @@ export const MAJOR_STATUS: Record<string, { label: string; state: FeedState }> =
   UNAVAILABLE: { label: '조회 불가', state: 'failed' },
 };
 export type OfficialFeeds = { earthquakes: Feed; warnings: Feed; messages: Feed; wildfire: WildfireRisk; major?: { label: string; state: FeedState } };
+export function retainPreviousOfficialFeeds(next: OfficialFeeds | 'unsupported', previous: OfficialFeeds | 'unsupported') {
+  if (next === 'unsupported' || previous === 'unsupported') return next;
+  return { ...next, earthquakes: retainPreviousFeed(next.earthquakes, previous.earthquakes),
+    warnings: retainPreviousFeed(next.warnings, previous.warnings), messages: retainPreviousFeed(next.messages, previous.messages),
+    wildfire: next.wildfire.state === 'failed' && previous.wildfire.forecasts.length
+      ? { ...previous.wildfire, state: 'stale' as const, data: '이전 예보', run: next.wildfire.run } : next.wildfire };
+}
 /**
  * 홈 '공식 발표' 카드: 대시보드의 전국 공식 발표 묶음. 좌표 없이 부름 (officialFeeds 는 위치와 무관한 전국 자료)
  * 각 영역은 따로 판정 (재난 사건 API 가 503 이어도 공식 발표는 그대로 보여 줌)
  * 서버가 officialFeeds 를 주지 않으면(아직 배포 안 된 서버) unsupported
  */
-export async function fetchOfficialFeeds(): Promise<OfficialFeeds | 'unsupported'> {
-  const r = await call<{ officialFeeds?: Raw; majorDisastersDataStatus?: string | null }>('/api/v1/dashboard');
+export async function fetchOfficialFeeds(force = false): Promise<OfficialFeeds | 'unsupported'> {
+  const r = await readDisasterData<{ officialFeeds?: Raw; majorDisastersDataStatus?: string | null }>('/api/v1/dashboard', force);
   const f = r.officialFeeds;
   if (!f) return 'unsupported';
   const m = r.majorDisastersDataStatus;
@@ -162,12 +177,12 @@ async function asFeed(load: () => Promise<Feed>): Promise<Feed> {
     throw e;
   }
 }
-export const fetchNotices = (source: 'KMA_EARTHQUAKE' | 'KMA_WARNING', page = 0) =>
-  asFeed(async () => noticeFeed(await call(`/api/v1/disasters/official-notices?source=${source}&page=${page}&size=20`)));
-export const fetchMessages = (page = 0) =>
-  asFeed(async () => messageFeed(await call(`/api/v1/disasters/disaster-messages?page=${page}&size=20`)));
-export const fetchWildfireRisk = async (): Promise<WildfireRisk> => {
-  try { return riskFeed(await call('/api/v1/disasters/wildfire-risk')); } catch (e) {
+export const fetchNotices = (source: 'KMA_EARTHQUAKE' | 'KMA_WARNING', page = 0, force = false) =>
+  asFeed(async () => noticeFeed(await readDisasterData(`/api/v1/disasters/official-notices?source=${source}&page=${page}&size=20`, force)));
+export const fetchMessages = (page = 0, force = false) =>
+  asFeed(async () => messageFeed(await readDisasterData(`/api/v1/disasters/disaster-messages?page=${page}&size=20`, force)));
+export const fetchWildfireRisk = async (force = false): Promise<WildfireRisk> => {
+  try { return riskFeed(await readDisasterData('/api/v1/disasters/wildfire-risk', force)); } catch (e) {
     if (e instanceof ApiError && e.status === 404) return { state: 'unsupported', data: '서버 미지원', run: '확인 불가', forecasts: [] };
     throw e;
   }
