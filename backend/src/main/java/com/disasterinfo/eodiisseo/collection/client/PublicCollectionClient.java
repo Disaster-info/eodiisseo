@@ -186,11 +186,17 @@ public class PublicCollectionClient implements CollectionClient {
             if(expected!=null&&expected!=count)throw new ApiProblem(502,"COLLECTION_SNAPSHOT_CHANGED","페이지 수집 중 제공처 자료 건수가 변경되었습니다.");expected=count;
             var items=endpoint.safety()?envelope.path("body"):body.path("items").path("item");
             if(civil && items.isMissingNode())items=body.path("items");
-            if(count==0){if(page!=1)throw invalid();return List.of();}
+            boolean noticeList=Set.of("KMA_EARTHQUAKE","KMA_WARNING").contains(source);
+            if(count==0){
+                if(page!=1 || (items.isArray()&&!items.isEmpty()))throw invalid();
+                return List.of();
+            }
             if(!items.isArray()||items.isEmpty())throw invalid();
             // The code feed can contain multiple rows for the same station/sequence/area/action.
             // Preserve all rows and verify page metadata. Its row ordinal is never an announcement ID.
             boolean warningCodes=source.equals("getPwnCd");
+            if(noticeList && ((body.has("pageNo")&&body.path("pageNo").asInt(-1)!=page)
+                    || items.size()!=Math.min(pageSize,count-received)))throw invalid();
             if((warningCodes || FOREST.equals(source) || shelterSource(source))
                     && (body.path("pageNo").asInt(-1)!=page || body.path("numOfRows").asInt(-1)!=pageSize
                     || items.size()!=Math.min(pageSize,count-received)))throw invalid();

@@ -21,6 +21,8 @@ public class OfficialNoticeController {
     private final OwnedDatabase db;
     private final ObjectMapper json;
     private final Clock clock;
+    @org.springframework.beans.factory.annotation.Value(com.disasterinfo.eodiisseo.collection.domain.CollectionFreshness.READ_GRACE)
+    private long graceSeconds=com.disasterinfo.eodiisseo.collection.domain.CollectionFreshness.DEFAULT_GRACE_SECONDS;
 
     public OfficialNoticeController(OwnedDatabase db,ObjectMapper json,Clock clock){
         this.db=db;this.json=json;this.clock=clock;
@@ -30,8 +32,8 @@ public class OfficialNoticeController {
             select r.record_id,s.endpoint_key,s.name,r.source_record_key,r.collected_at,r.payload::text payload,
                    v.revision_no,d.bulletin::text bulletin,d.warning_codes::text warning_codes
             from collection_raw_record r join data_source s using(source_id)
-            join lateral (select revision_no,content_hash from collection_raw_revision where record_id=r.record_id
-                          order by revision_no desc limit 1) v on v.content_hash=r.content_hash
+            join lateral (select revision_no,content_hash,payload from collection_raw_revision where record_id=r.record_id
+                          order by revision_no desc limit 1) v on v.content_hash=r.content_hash and v.payload=r.payload
             left join collection_warning_detail d on d.record_id=r.record_id and d.revision_no=v.revision_no
             where s.endpoint_key in ('KMA_EARTHQUAKE','KMA_WARNING')
             """;
@@ -49,27 +51,41 @@ public class OfficialNoticeController {
                  order by (r.payload->>'tmFc') desc,r.record_id desc limit ? offset ?
                 """,source,from,to,size,(long)page*size);
         var run=db.one("""
-                select r.status,r.finished_at,s.active,s.collection_interval_minutes,w.from_day,w.to_day
-                from data_source s join collection_run r using(source_id)
+                select s.source_id,r.status,r.finished_at,s.active,s.name,s.collection_interval_minutes,w.from_day,w.to_day
+                from data_source s left join lateral (
+                    select run_id,status,finished_at from collection_run where source_id=s.source_id and mode='LIVE'
+                      and status in ('SUCCESS','FAILED') order by started_at desc,run_id desc limit 1
+                ) r on true
                 left join collection_notice_window w using(run_id)
-                where s.endpoint_key=? and r.mode='LIVE' order by r.started_at desc,r.run_id desc limit 1
+                where s.endpoint_key=?
                 """,source);
         String state=state(run,day,now);
+        if("LATEST".equals(state) && db.count("""
+                select count(*) from collection_raw_record r
+                where r.source_id=? and r.payload->>'tmFc'>=? and r.payload->>'tmFc'<?
+                  and not exists(select 1 from (
+                      select content_hash,payload from collection_raw_revision
+                      where record_id=r.record_id order by revision_no desc limit 1
+                  ) v where v.content_hash=r.content_hash and v.payload=r.payload)
+                """,run.get("source_id"),from,to)>0) state="COVERAGE_UNVERIFIED";
         if(notices.isEmpty()&&!"LATEST".equals(state))
             throw new ApiProblem(503,"OFFICIAL_NOTICE_"+state,"Official notice coverage is unavailable.");
-        return Map.of("notices",notices.stream().map(this::notice).toList(),"dataStatus",state,
-                "fromDay",day.minusDays(1),"toDay",day);
+        return OwnedDatabase.object("notices",notices.stream().map(this::notice).toList(),"dataStatus",state,
+                "fromDay",day.minusDays(1),"toDay",day,"lastCollectedAt",run==null?null:OwnedDatabase.instant(run.get("finished_at")),
+                "organization",run==null?null:run.get("name"));
     }
 
-    private static String state(Map<String,Object> run,LocalDate day,Instant now){
+    private String state(Map<String,Object> run,LocalDate day,Instant now){
         if(run==null)return "NOT_STARTED";
+        if(!Boolean.TRUE.equals(run.get("active")))return "COVERAGE_UNVERIFIED";
+        if(run.get("status")==null)return "NOT_STARTED";
         if("FAILED".equals(run.get("status")))return "FAILED";
         if(!"SUCCESS".equals(run.get("status"))||!Boolean.TRUE.equals(run.get("active"))
                 ||!java.sql.Date.valueOf(day.minusDays(1)).equals(run.get("from_day"))
                 ||!java.sql.Date.valueOf(day).equals(run.get("to_day")))return "COVERAGE_UNVERIFIED";
         Instant finished=OwnedDatabase.instant(run.get("finished_at"));
-        var interval=(Number)run.get("collection_interval_minutes");
-        if(finished==null||finished.isAfter(now)||finished.isBefore(now.minus(Duration.ofMinutes(interval==null?15:interval.longValue()))))
+        var limit=com.disasterinfo.eodiisseo.collection.domain.CollectionFreshness.limit(run.get("collection_interval_minutes"),Duration.ofMinutes(15),graceSeconds);
+        if(!com.disasterinfo.eodiisseo.collection.domain.CollectionFreshness.includes(finished,now,limit))
             return "STALE";
         return "LATEST";
     }

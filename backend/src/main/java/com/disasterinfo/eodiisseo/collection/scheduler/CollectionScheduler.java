@@ -29,6 +29,6 @@ public class CollectionScheduler {
         scheduler.setThreadNamePrefix("shelter-collection-");
         return scheduler;
     }
-    @Scheduled(fixedDelayString="${COLLECTION_SCHEDULE_INTERVAL_MS:60000}",initialDelayString="${COLLECTION_SCHEDULE_INTERVAL_MS:60000}")
+    @Scheduled(fixedDelayString="${COLLECTION_SCHEDULE_INTERVAL_MS:5000}",initialDelayString="${COLLECTION_SCHEDULE_INTERVAL_MS:5000}")
     public void schedule(){service.enqueueDue();}
 }

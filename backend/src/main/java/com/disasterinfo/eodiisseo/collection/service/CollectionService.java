@@ -144,24 +144,35 @@ public class CollectionService {
     }
     public void enqueueDue(){
         if(!enabled)return;
-        for(var source:repository.sources(null,false)){
-            String endpoint=(String)source.get("endpoint_key");Object interval=source.get("collection_interval_minutes");
-            if(interval==null||!client.configuredSources().contains(endpoint))continue;
-            var latest=repository.database().one("select status,coalesce(finished_at,started_at) retry_at,error_code from collection_run where source_id=? and mode='LIVE' order by started_at desc,run_id desc limit 1",source.get("source_id"));
-            long delay=((Number)interval).longValue()*60;
-            if(latest!=null){
-                if("RUNNING".equals(latest.get("status")))continue;
-                if("FAILED".equals(latest.get("status"))){
-                    if(Set.of("COLLECTION_DAILY_QUOTA_EXHAUSTED","COLLECTION_SHELTER_SNAPSHOT_EXCEEDS_DAILY_LIMIT")
-                            .contains(Objects.toString(latest.get("error_code"),""))){
-                        var zone=ZoneId.of("Asia/Seoul");
-                        if(LocalDate.ofInstant(com.disasterinfo.eodiisseo.auth.repository.OwnedDatabase.instant(latest.get("retry_at")),zone)
-                                .equals(LocalDate.ofInstant(clock.instant(),zone)))continue;
-                    }else delay="COLLECTION_PROVIDER_RATE_LIMITED".equals(latest.get("error_code"))?Math.max(60,rateLimitRetrySeconds):Math.max(1,failureRetrySeconds);
-                }
-                if(com.disasterinfo.eodiisseo.auth.repository.OwnedDatabase.instant(latest.get("retry_at")).isAfter(clock.instant().minusSeconds(delay)))continue;
+        var configured=client.configuredSources();
+        if(configured.isEmpty())return;
+        var checkedAt=clock.instant();
+        if(repository.scheduledSources().stream().noneMatch(row->due(row,configured,checkedAt)))return;
+        tx.executeWithoutResult(status->{
+            repository.gate();
+            var now=clock.instant();
+            repository.expire(now);
+            for(var row:repository.scheduledSources()){
+                if(!due(row,configured,now))continue;
+                UUID source=(UUID)row.get("source_id");
+                if(!repository.locked(source,"LIVE"))
+                    repository.enqueue(UUID.randomUUID(),source,"LIVE",null,null,now,"SCHEDULED");
             }
-            try{request(null,endpoint,"LIVE",false);}catch(ApiProblem expected){if(expected.status()!=409)throw expected;}
+        });
+    }
+
+    private boolean due(Map<String,Object> row,Set<String> configured,Instant now){
+        if(!configured.contains(row.get("endpoint_key")) || "RUNNING".equals(row.get("status")))return false;
+        var previous=com.disasterinfo.eodiisseo.auth.repository.OwnedDatabase.instant(row.get("retry_at"));
+        if(previous==null)return true;
+        long delay=((Number)row.get("collection_interval_minutes")).longValue()*60;
+        if("FAILED".equals(row.get("status"))){
+            String code=Objects.toString(row.get("error_code"),"");
+            if(Set.of("COLLECTION_DAILY_QUOTA_EXHAUSTED","COLLECTION_SHELTER_SNAPSHOT_EXCEEDS_DAILY_LIMIT").contains(code)){
+                var zone=ZoneId.of("Asia/Seoul");
+                if(LocalDate.ofInstant(previous,zone).equals(LocalDate.ofInstant(now,zone)))return false;
+            }else delay="COLLECTION_PROVIDER_RATE_LIMITED".equals(code)?Math.max(60,rateLimitRetrySeconds):Math.max(1,failureRetrySeconds);
         }
+        return !previous.plusSeconds(delay).isAfter(now);
     }
 }

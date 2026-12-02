@@ -32,6 +32,82 @@ import static org.mockito.ArgumentMatchers.*;
 
 @EnabledIfEnvironmentVariable(named="EODIISSEO_KMA_NOTICE_DB_TEST",matches="true")
 class KmaNoticeCollectionPostgresTest {
+    @Test void completedEmptyAnnouncementWindowStaysFreshThrough420SecondsOnly() {
+        var now=Instant.parse("2026-12-02T08:00:00Z");
+        var clock=mock(Clock.class);
+        when(clock.instant()).thenReturn(now);
+        var notices=new OfficialNoticeController(db,json,clock);
+        var incidents=new OfficialDisasterQueryService(db,clock,Duration.ofHours(24));
+        UUID run=UUID.randomUUID();
+        db.update("update data_source set active=true,collection_interval_minutes=5 where endpoint_key=?",EARTHQUAKE);
+        db.update("""
+                insert into collection_run(run_id,source_id,mode,started_at,finished_at,status,trigger_type)
+                select ?,source_id,'LIVE',?,?,'SUCCESS','MANUAL' from data_source where endpoint_key=?
+                """,run,now.minusSeconds(600),now,EARTHQUAKE);
+        db.update("insert into collection_notice_window values(?,date '2026-12-01',date '2026-12-02')",run);
+        for(int age:List.of(299,300,301,360,419,420,421,-1)){
+            db.update("update collection_run set finished_at=? where run_id=?",now.minusSeconds(age),run);
+            if(age>=0 && age<=420)assertEquals("LATEST",notices.list(EARTHQUAKE,0,20).get("dataStatus"),"age="+age);
+            else assertEquals("OFFICIAL_NOTICE_STALE",assertThrows(ApiProblem.class,()->notices.list(EARTHQUAKE,0,20)).code());
+            var reason=assertThrows(com.disasterinfo.eodiisseo.dashboard.DashboardException.class,
+                    ()->incidents.verifiedList("EARTHQUAKE","OCCURRED",0,20)).reason().name();
+            assertEquals(age>=0 && age<=420?"DISASTER_COVERAGE_UNVERIFIED":"DISASTER_COLLECTION_STALE",reason);
+        }
+        db.update("update collection_run set finished_at=? where run_id=?",now.minusSeconds(360),run);
+        db.update("""
+                insert into collection_run(run_id,source_id,mode,started_at,status,trigger_type)
+                select ?,source_id,'LIVE',?,'RUNNING','SCHEDULED' from data_source where endpoint_key=?
+                """,UUID.randomUUID(),now,EARTHQUAKE);
+        assertEquals("LATEST",notices.list(EARTHQUAKE,0,20).get("dataStatus"));
+        UUID broken=UUID.randomUUID();
+        db.update("""
+                insert into collection_raw_record
+                select ?,source_id,'corrupt','{"tmFc":"202612021600"}'::jsonb,repeat('a',64),?,?
+                from data_source where endpoint_key=?
+                """,broken,now,now,EARTHQUAKE);
+        assertEquals("OFFICIAL_NOTICE_COVERAGE_UNVERIFIED",
+                assertThrows(ApiProblem.class,()->notices.list(EARTHQUAKE,0,20)).code());
+        db.update("delete from collection_raw_record where record_id=?",broken);
+        db.update("update collection_run set status='FAILED',finished_at=? where run_id=?",now,run);
+        assertEquals("OFFICIAL_NOTICE_FAILED",assertThrows(ApiProblem.class,()->notices.list(EARTHQUAKE,0,20)).code());
+        db.update("update collection_run set status='SUCCESS' where run_id=?",run);
+        when(clock.instant()).thenReturn(Instant.parse("2026-12-02T15:00:00Z"));
+        assertEquals("OFFICIAL_NOTICE_COVERAGE_UNVERIFIED",assertThrows(ApiProblem.class,()->notices.list(EARTHQUAKE,0,20)).code());
+    }
+
+    @Test void schedulerRechecksDueTimeUnderLockAndRespectsCompletionAndRetryRules() {
+        var now=Instant.parse("2026-12-02T08:00:00Z");
+        var clock=mock(Clock.class);
+        when(clock.instant()).thenReturn(now);
+        var repo=new CollectionRepository(db);
+        var writer=new CollectionRecordWriter(db,json,mock(VerifiedIncidentService.class));
+        var client=mock(com.disasterinfo.eodiisseo.collection.client.CollectionClient.class);
+        when(client.configuredSources()).thenReturn(Set.of(EARTHQUAKE,WARNING));
+        db.update("update data_source set active=true,collection_interval_minutes=5 where endpoint_key=?",EARTHQUAKE);
+        db.update("update data_source set active=true,collection_interval_minutes=10 where endpoint_key=?",WARNING);
+        when(client.fetch(anyString(),any())).thenReturn(List.of());
+        var worker=new CollectionService(repo,client,writer,manager,clock,true);
+        var restarted=new CollectionService(repo,client,writer,manager,clock,true);
+        worker.enqueueDue();
+        restarted.enqueueDue();
+        assertEquals(2,db.count("select count(*) from collection_run"));
+        worker.workOneDisaster();worker.workOneDisaster();
+        when(clock.instant()).thenReturn(now.plusSeconds(299));
+        restarted.enqueueDue();
+        assertEquals(2,db.count("select count(*) from collection_run"));
+        when(clock.instant()).thenReturn(now.plusSeconds(300));
+        worker.enqueueDue();restarted.enqueueDue();
+        assertEquals(3,db.count("select count(*) from collection_run"));
+        when(client.fetch(eq(EARTHQUAKE),any())).thenThrow(new ApiProblem(502,"COLLECTION_PROVIDER_RATE_LIMITED","fixture"));
+        restarted.workOneDisaster();
+        when(clock.instant()).thenReturn(now.plusSeconds(600));
+        restarted.enqueueDue();
+        assertEquals(4,db.count("select count(*) from collection_run"));
+        when(clock.instant()).thenReturn(now.plusSeconds(3900));
+        restarted.enqueueDue();
+        assertEquals(5,db.count("select count(*) from collection_run"));
+        verify(client,times(3)).fetch(anyString(),any());
+    }
     @Configuration(proxyBeanMethods=false)
     @EnableScheduling
     static class Scheduling {}

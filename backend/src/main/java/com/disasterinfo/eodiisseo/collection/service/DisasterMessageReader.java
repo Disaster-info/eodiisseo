@@ -61,7 +61,8 @@ public class DisasterMessageReader {
                 select s.active,s.collection_interval_minutes,r.status,r.finished_at
                 from data_source s left join lateral (
                     select status,finished_at from collection_run
-                    where source_id=s.source_id and mode='LIVE' order by started_at desc,run_id desc limit 1
+                    where source_id=s.source_id and mode='LIVE' and status in ('SUCCESS','FAILED')
+                    order by started_at desc,run_id desc limit 1
                 ) r on true where s.endpoint_key='SAFETYDATA_DISASTER_MESSAGE'
                 """);
         Instant last = run == null ? null : OwnedDatabase.instant(run.get("finished_at"));

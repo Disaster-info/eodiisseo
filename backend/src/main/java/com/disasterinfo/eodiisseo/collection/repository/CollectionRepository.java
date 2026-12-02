@@ -11,6 +11,17 @@ public class CollectionRepository {
     private final OwnedDatabase db;
     public CollectionRepository(OwnedDatabase db){this.db=db;}
     public OwnedDatabase database(){return db;}
+    public List<Map<String,Object>> scheduledSources(){
+        return db.rows("""
+                select p.source_id,p.endpoint_key,p.collection_interval_minutes,r.status,r.retry_at,r.error_code
+                from data_source p left join lateral (
+                    select status,coalesce(finished_at,started_at) retry_at,error_code from collection_run
+                    where source_id=p.source_id and mode='LIVE' order by started_at desc,run_id desc limit 1
+                ) r on true
+                where p.active and p.collection_interval_minutes>0
+                  and (p.source_kind in ('DISASTER','SHELTER') or p.endpoint_key in ('FOREST_WILDFIRE_RISK','KMA_HUB_REGION'))
+                """);
+    }
     public void gate(){db.rows("select pg_advisory_xact_lock(78161108)");}
     public List<Map<String,Object>> sources(String key,boolean shelter){return db.rows("select * from data_source where active and (source_kind in ('DISASTER','SHELTER') or endpoint_key in ('FOREST_WILDFIRE_RISK','KMA_HUB_REGION')) and (?::text is null or endpoint_key=?) and (not ? or source_kind='SHELTER') order by endpoint_key",key,key,shelter);}
     public Map<String,Object> pending(){return pending(null);}
