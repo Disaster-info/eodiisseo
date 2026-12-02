@@ -432,22 +432,6 @@ export const checkItem = (listId: string, itemId: string, completed: boolean) =>
 export const AI_QUESTION_MAX = 2000; // 백엔드 ChatRequest.MAX_LENGTH 와 같게
 // 공식 자료 검색 + AI 생성이라 일반 요청(15초)보다 길게 기다림
 // conversationId: 서버가 앞 답변에서 준 대화 ID 가 있을 때만 보냄 (연속 대화). 새 대화는 생략
-// 챗봇 출처 링크: 서버 출처에는 기관·제목만 있어, 백엔드 안내 문서(docs/situational-chat.md)의 국민안전24 국민행동요령 주소로 연결
-// 제목에서 재난 종류를 찾지 못하면 기관 누리집. 모르는 기관은 링크 없이 이름만
-const SAFE24 = 'https://www.safekorea.go.kr/safekorea-kor/acts/nacts/action-guide.do?menuSn=4&category=';
-const GUIDE_URL: [RegExp, string][] = [
-  [/지진/, 'https://www.safekorea.go.kr/safekorea-kor/em/emergency/emergency_eq2.html'],
-  [/침수/, `${SAFE24}inundation`], [/호우|홍수/, `${SAFE24}heavyRain`], [/산불/, `${SAFE24}forestFires`],
-];
-const ORG_URL: [RegExp, string][] = [
-  [/국민안전24|행정안전부/, 'https://www.safekorea.go.kr'], [/기상청/, 'https://www.weather.go.kr'], [/산림청/, 'https://www.forest.go.kr'], [/소방청/, 'https://www.nfa.go.kr'],
-];
-export type ChatSource = { label: string; url?: string };
-const sourceOf = (x: { organization?: string | null; title?: string | null }): ChatSource => {
-  const org = x.organization ?? '출처 미상', title = x.title ?? '';
-  const url = (/국민안전24|행정안전부/.test(org) ? GUIDE_URL.find(([re]) => re.test(title))?.[1] : undefined) ?? ORG_URL.find(([re]) => re.test(org))?.[1];
-  return { label: title ? `${org} · ${title}` : org, url };
-};
 /**
  * answerType: AI = 검증된 AI 설명 포함, FALLBACK = 서버가 구성한 검증된 기본 안전수칙 (긴급 상황의 정상 응답일 수 있음 → 오류로 보지 않음)
  * conversationId 는 서버가 준 경우에만 다음 질문에 붙임 (거부·철회 후 긴급 안내 등에는 없음)
@@ -457,7 +441,7 @@ export async function askGuidance(question: string, conversationId?: string, loc
   const r = await call<{ answerType: 'AI' | 'FALLBACK'; answer: string; sources: { organization: string; title: string }[]; conversationId?: string | null }>(
     '/api/v1/ai/guidance', send('POST', { question, ...(conversationId && { conversationId }),
       ...(location && { location: { latitude: location.lat, longitude: location.lon } }) }), 60_000);
-  return { text: r.answer, fallback: r.answerType !== 'AI', sources: (r.sources ?? []).map(sourceOf), conversationId: r.conversationId ?? undefined };
+  return { text: r.answer, fallback: r.answerType !== 'AI', sources: r.sources ?? [], conversationId: r.conversationId ?? undefined };
 }
 /**
  * 외부 AI 처리 동의 (질문을 외부 AI 로 보내 답을 만드는 데 대한 동의)

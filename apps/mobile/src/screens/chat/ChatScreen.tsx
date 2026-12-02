@@ -1,15 +1,41 @@
 // FS-CHAT-001: AI 재난 대응 안내 — 공식 행동요령 검색 → 근거가 있을 때만 AI 답변, 없으면 기본 행동요령
 // C안: 남색 띠 위에 안내 문구, 내 질문은 남색 말풍선, AI 답변은 점선 쿠폰(공식 정보와 구분)
 import { useEffect, useRef, useState } from 'react';
-import { AccessibilityInfo, ActivityIndicator, Linking, ScrollView, Text, TextInput, View, type ScrollViewInstance } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, Linking, Pressable, ScrollView, Text, TextInput, View, type ScrollViewInstance } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppSwitch, Badge, Btn, Chip, Header, Icon, notify, useLayout, useTheme } from '../../components/ui';
-import { AI_QUESTION_MAX, AiConsent, ChatSource, aiConsentApi, askGuidance, errText, useLoad } from '../../data/server';
+import { chatReplyDisplay, type ChatSource } from '../../data/chatDisplay';
+import { AI_QUESTION_MAX, AiConsent, aiConsentApi, askGuidance, errText, useLoad } from '../../data/server';
 import { useApp } from '../../store/AppContext';
 
 // retry = 실패한 답의 원래 질문 (다시 시도 버튼으로 같은 질문을 다시 보냄)
 type Msg = { id: number; me: boolean; text: string; sources?: ChatSource[]; fallback?: boolean; failed?: boolean; retry?: string };
+
+function ReplySources({ sources }: { sources: ReturnType<typeof chatReplyDisplay>['sources'] }) {
+  const [expanded, setExpanded] = useState(false);
+  const { C, s } = useTheme();
+  if (!sources.length) return null;
+  return (
+    <View style={{ marginTop: 4 }}>
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
+        onPress={() => setExpanded(open => !open)} style={[s.row, { alignSelf: 'flex-start', minHeight: 36, gap: 4 }]}>
+        <Icon name={expanded ? 'chevron-up' : 'chevron-down'} size={14} color={C.sub} />
+        <Text style={s.small}>출처 확인</Text>
+      </Pressable>
+      {expanded && sources.map(({ label, url }, index) => (
+        <View key={`${label}:${index}`} style={[s.row, { marginTop: 4 }]}>
+          <Icon name={url ? 'open-outline' : 'document-text-outline'} size={14} color={url ? C.primary : C.sub} />
+          {url
+            ? <Text style={[s.muted, { marginTop: 0, color: C.primary, textDecorationLine: 'underline', flexShrink: 1 }]}
+                accessibilityRole="link" accessibilityLabel={`출처 ${label}, 공식 누리집 열기`}
+                onPress={() => Linking.openURL(url).catch(() => {})}>{label}</Text>
+            : <Text style={[s.muted, { marginTop: 0, flexShrink: 1 }]}>{label}</Text>}
+        </View>
+      ))}
+    </View>
+  );
+}
 // 답변 안의 http(s) 주소는 눌러서 열 수 있게 (서버가 공식 발표 원문 주소를 붙여 줄 때가 있음)
 const URL_RE = /(https?:\/\/[^\s)]+)/g;
 function Linked({ text, style, link }: { text: string; style: object; link: object }) {
@@ -129,29 +155,25 @@ export default function ChatScreen() {
         {msgs.length === 0 && (
           <View style={[s.row, { flexWrap: 'wrap' }]}>{SUGGEST.map(x => <Chip key={x} text={x} on={false} onPress={() => ask(x)} />)}</View>
         )}
-        {msgs.map(m => m.me ? (
+        {msgs.map(m => {
+          if (m.me) return (
           <View key={m.id} style={{ alignSelf: 'flex-end', maxWidth: '85%', backgroundColor: C.navy, borderRadius: 16, borderBottomRightRadius: 4, padding: 12 }}>
             <Text style={[s.body, { color: C.onSign }]} lineBreakStrategyIOS="hangul-word">{m.text}</Text>
           </View>
-        ) : (
+          );
+          const reply = m.failed ? { text: m.text, sources: [] } : chatReplyDisplay(m.text, m.sources);
+          return (
           <View key={m.id} style={[s.card, { maxWidth: '92%', borderWidth: 1.5, borderStyle: 'dashed', borderColor: m.fallback ? C.perf : C.tabOn }]}>
             <View style={{ alignSelf: 'flex-start', marginBottom: 6 }}>
               {/* FALLBACK = 서버가 구성한 검증된 기본 안전수칙 (오류 아님). 오류는 '응답 실패'로만 */}
               <Badge text={m.failed ? '응답 실패' : m.fallback ? '검증된 기본 안전수칙' : 'AI 생성 안내'} icon={m.failed ? 'cloud-offline-outline' : m.fallback ? 'book-outline' : 'sparkles'} color={m.failed ? C.danger : m.fallback ? C.sub : C.tabOn} />
             </View>
-            <Linked text={m.text} style={s.body} link={{ color: C.primary, textDecorationLine: 'underline' }} />
+            {!!reply.text && <Linked text={reply.text} style={s.body} link={{ color: C.primary, textDecorationLine: 'underline' }} />}
             {!!m.retry && <View style={{ marginTop: 8 }}><Btn title="다시 시도" icon="refresh" color={C.navy} onPress={() => ask(m.retry!, m.id)} /></View>}
-            {m.sources?.map(src => (
-              <View key={src.label} style={[s.row, { marginTop: 6 }]}>
-                <Icon name={src.url ? 'open-outline' : 'document-text-outline'} size={14} color={src.url ? C.primary : C.sub} />
-                {src.url
-                  ? <Text style={[s.muted, { marginTop: 0, color: C.primary, textDecorationLine: 'underline', flexShrink: 1 }]} accessibilityRole="link"
-                      accessibilityLabel={`출처 ${src.label}, 공식 누리집 열기`} onPress={() => Linking.openURL(src.url!).catch(() => {})}>출처: {src.label}</Text>
-                  : <Text style={[s.muted, { marginTop: 0, flexShrink: 1 }]}>출처: {src.label}</Text>}
-              </View>
-            ))}
+            <ReplySources sources={reply.sources} />
           </View>
-        ))}
+          );
+        })}
         {pending && <View style={s.row}><ActivityIndicator color={C.tabOn} /><Text style={s.muted}>공식 자료를 찾고 있어요…</Text></View>}
       </ScrollView>
       <View style={{ paddingTop: 12, paddingHorizontal: Math.max(12, gutter), paddingBottom: 12 + bottom, backgroundColor: C.card, borderTopWidth: 1, borderTopColor: C.border }}>
