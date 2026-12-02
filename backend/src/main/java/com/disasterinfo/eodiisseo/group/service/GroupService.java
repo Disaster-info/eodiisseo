@@ -1,5 +1,7 @@
 package com.disasterinfo.eodiisseo.group.service;
 import com.disasterinfo.eodiisseo.auth.exception.ApiProblem;
+import com.disasterinfo.eodiisseo.demo.DemoDisasterController.DemoDisaster;
+import com.disasterinfo.eodiisseo.demo.DemoDisasterService;
 
 import com.disasterinfo.eodiisseo.group.repository.GroupRepository;
 import java.security.SecureRandom;
@@ -14,6 +16,8 @@ import static com.disasterinfo.eodiisseo.auth.repository.OwnedDatabase.*;
 
 @Service @Profile("!test")
 public class GroupService {
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private DemoDisasterService demos;
     private final GroupRepository repository;private final Clock clock;private final long staleSeconds;
     private final SecureRandom random=new SecureRandom();
     public GroupService(GroupRepository repository,Clock clock,@Value("${LOCATION_STALE_AFTER_SECONDS:300}") long staleSeconds) {
@@ -99,6 +103,7 @@ public class GroupService {
     }
     @Transactional(readOnly=true) @SuppressWarnings("unchecked") public Map<String,Object> impacts(UUID actor,UUID group) {
         var members=(List<Map<String,Object>>)locations(actor,group).get("members");var results=new ArrayList<Map<String,Object>>();var now=clock.instant();
+        var demo=demos==null?null:demos.snapshot();
         if(!repository.tableExists("disaster") || !repository.tableExists("disaster_area") || !repository.tableExists("admin_area")) throw new ApiProblem(503,"GIS_DEPENDENCY_NOT_READY","공통 GIS 스키마 연결이 필요합니다.");
         var disasters=repository.listActiveOfficialDisasters();
         var runs=repository.tableExists("collection_run")?repository.latestImpactCollectionRuns():List.<Map<String,Object>>of();
@@ -119,10 +124,29 @@ public class GroupService {
                 case "INSIDE_AFFECTED_AREA" -> null;
                 default -> impactLimitation(runs,knownArea,!disasters.isEmpty(),now);
             };
-            results.add(object("memberId",m.get("memberId"),"name",m.get("name"),"status",state,"impactReason",reason,
-                    "locationStatus",m.get("locationStatus"),"locationUpdatedAt",m.get("updatedAt"),"evaluatedAt",now,"affectedDisasters",affected));
+            var result=object("memberId",m.get("memberId"),"name",m.get("name"),"status",state,"impactReason",reason,
+                    "locationStatus",m.get("locationStatus"),"locationUpdatedAt",m.get("updatedAt"),"evaluatedAt",now,"affectedDisasters",affected);
+            if(demos!=null) result.put("demoImpact",demo==null?null:demoImpact(demo,m));
+            results.add(result);
         }
         return object("members",results);
+    }
+    private Map<String,Object> demoImpact(DemoDisaster demo, Map<String,Object> member) {
+        String status;
+        if("STALE".equals(member.get("locationStatus"))) status="LOCATION_STALE";
+        else if(!"AVAILABLE".equals(member.get("locationStatus"))
+                || !validCoordinate(member.get("longitude"),180) || !validCoordinate(member.get("latitude"),90))
+            status="LOCATION_UNAVAILABLE";
+        else {
+            Boolean covered=repository.demoAreaCovers(demo.regionCode(),((Number)member.get("longitude")).doubleValue(),
+                    ((Number)member.get("latitude")).doubleValue());
+            status=covered==null?"AREA_UNKNOWN":covered?"INSIDE_DEMO_AREA":"OUTSIDE_DEMO_AREA";
+        }
+        return object("demoId",demo.demoId(),"type",demo.type(),"regionCode",demo.regionCode(),
+                "regionName",demo.regionName(),"status",status,"expiresAt",demo.expiresAt(),"test",demo.test());
+    }
+    private static boolean validCoordinate(Object value,int limit) {
+        return value instanceof Number number && Math.abs(number.doubleValue())<=limit;
     }
     private static String impactLimitation(List<Map<String,Object>> runs,boolean knownArea,boolean hasIncidents,Instant now){
         if(runs.stream().noneMatch(r->r.get("status")!=null))return "COLLECTION_NOT_STARTED";
